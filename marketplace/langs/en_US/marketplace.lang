@@ -515,3 +515,6 @@ NonCompliantOnlineModules=Online modules not compliant with current rules
 Anomalies=Anomalies
 FailedRules=Failed rules
 ValidationCheckFailed=One or more validation rules failed
+
+# Website account
+currentPasswordRequiredToChangeEmail=Your current password is required to change your email
