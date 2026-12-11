@@ -33,6 +33,12 @@ sh run.sh '03_*'   # only one phase (here: cart)
 
 The HTML report is written to `report/`.
 
+## Security tests
+
+`06_security_*.hurl` check the findings of the security review (F01, F03, F10, F12). They are read only and run in `safe` mode.
+They need the extra variables `api_url`, `paid_order_ref`, `paid_order_account_id` and `paid_order_product_id` (see `vars.env.example`).
+A failing test means the vulnerability is still present on the instance. Static checks of the other findings are in `test/phpunit/SecurityStaticTest.php`.
+
 ## Fixtures
 
 `fixtures/` holds the files uploaded by the vendor tests (fake module zip named `module_hurltest-1.0.0.zip`, PNG images). The module is not installable.
