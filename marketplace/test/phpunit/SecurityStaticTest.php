@@ -241,7 +241,7 @@ class SecurityStaticTest extends TestCase
 		$this->assertHasNot('/virtual_product_file\'\]\[\'name\'\]\)\s*&&\s*!empty\(getDolGlobalInt\("MARKETPLACE_ENABLE_DOLIBARR_FEATURES"\)\)/', $edit, 'F02: the package is validated by checkZipFile() only when MARKETPLACE_ENABLE_DOLIBARR_FEATURES is on');
 
 		$lib = self::stripComments(self::page('_library_page_lib'));
-		$this->assertHasNot('/'.preg_quote("move_uploaded_file(\$object['virtual_product_file']", '/').'/', $lib, 'F02: package is moved with native move_uploaded_file() (no dangerous extension check, no .noexe)');
+		$this->assertHasNot('/(?<!dol_)'.preg_quote("move_uploaded_file(\$object['virtual_product_file']", '/').'/', $lib, 'F02: package is moved with native move_uploaded_file() (no dangerous extension check, no .noexe)');
 
 		$check = self::functionBody($lib, 'checkZipFile');
 		$this->assertHasNot('/\\\\\.svg\|/', $check, 'F02: .svg packages are allowed (stored XSS when served inline)');
