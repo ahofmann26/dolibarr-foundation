@@ -44,6 +44,12 @@ A failing test means the vulnerability is still present on the instance. Static 
 The forms of the website (login, register, account, forgot password, vendor module form) are refused without the anti-CSRF token of the session.
 Before the first form POST, each file reads it from `login-register.php` (capture `csrf_token`) and sends it as the form field `csrf_token`.
 
+## Failed logins
+
+The website refuses the login after 10 failed logins of the same account, or 50 failed logins from the same IP, during 15 minutes
+(constants `MARKETPLACE_LOGIN_MAX_FAILURES` and `MARKETPLACE_LOGIN_FAILURE_DELAY`). `02_login_refused.hurl` makes 3 failures at each run:
+if the suite is run many times in a short time, wait the end of the window or set `MARKETPLACE_LOGIN_MAX_FAILURES` to 0 on the test instance.
+
 ## Fixtures
 
 `fixtures/` holds the files uploaded by the vendor tests (fake module zip named `module_hurltest-1.0.0.zip`, PNG images). The module is not installable.
