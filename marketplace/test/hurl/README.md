@@ -35,9 +35,14 @@ The HTML report is written to `report/`.
 
 ## Security tests
 
-`06_security_*.hurl` check the findings of the security review (F01, F03, F10, F12). They are read only and run in `safe` mode.
+`06_security_*.hurl` check the findings of the security review (F01, F03, F07, F10, F12). They are read only and run in `safe` mode.
 They need the extra variables `api_url`, `paid_order_ref`, `paid_order_account_id` and `paid_order_product_id` (see `vars.env.example`).
 A failing test means the vulnerability is still present on the instance. Static checks of the other findings are in `test/phpunit/SecurityStaticTest.php`.
+
+## Anti-CSRF token
+
+The forms of the website (login, register, account, forgot password, vendor module form) are refused without the anti-CSRF token of the session.
+Before the first form POST, each file reads it from `login-register.php` (capture `csrf_token`) and sends it as the form field `csrf_token`.
 
 ## Fixtures
 

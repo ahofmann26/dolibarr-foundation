@@ -15,10 +15,19 @@ GET {{base_url}}/login-register.php
 {{basic_user}}: {{basic_password}}
 HTTP 200
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+[BasicAuth]
+{{basic_user}}: {{basic_password}}
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 POST {{base_url}}/login-register.php
 [BasicAuth]
 {{basic_user}}: {{basic_password}}
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: {{customer_email}}
