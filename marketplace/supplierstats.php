@@ -323,7 +323,7 @@ if (!empty($search_country)) {
 
 // Apply sorting
 if (in_array($sortfield, ['s.rowid', 's.nom', 's.name_alias', 's.ref_ext', 's.datec', 'country.label'])) {
-	$supplierListSql .= " ORDER BY " . $sortfield . " " . $sortorder;
+	$supplierListSql .= $db->order($sortfield, $sortorder);	// order() accepts only ASC or DESC for the sort order
 }
 
 //$supplierListSql .= $db->plimit($limit + 1, $offset);
