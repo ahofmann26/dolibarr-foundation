@@ -4,8 +4,15 @@
 GET {{base_url}}/login-register.php
 HTTP 200
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: {{customer_email}}
@@ -21,6 +28,7 @@ header "Location" contains "manage-products.php"
 # Same with a submit: the other vendor's module is not modified
 POST {{base_url}}/edit-module-product.php?id={{paid_product_id}}
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl takeover attempt
 HTTP 302

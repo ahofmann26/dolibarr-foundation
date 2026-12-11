@@ -117,7 +117,7 @@ fileSizeHigherHtmlFormLimit=File size if higher than limit in HTML form!
 ErrorMinVersionHigherThanMaxVersion=The minimum Dolibarr version must be lower than or equal to the maximum Dolibarr version.
 uploadAborted=File transfer was aborted!
 noFileOrSizeZero=File name was not defined or file size is null!
-packageFileNameExtension=Package file name must end with extension .odt, .pdf, .svg, .zip, .txt or .apk
+packageFileNameExtension=Package file name must end with extension .odt, .pdf, .zip, .txt (README.txt only) or .apk
 packageRuleViolation=Package seems to not respect some rules:
 packageReadmeTxt=If submitted package is just a .txt file, it must be named README.txt
 packageFileNamePrefix=Package file name must start with "module_" for a Dolibarr Module, "moduleXxx_" for a module for software Xxx, "theme_" for a theme, or "website_" for a website.
@@ -515,3 +515,7 @@ NonCompliantOnlineModules=Online modules not compliant with current rules
 Anomalies=Anomalies
 FailedRules=Failed rules
 ValidationCheckFailed=One or more validation rules failed
+
+# Website account
+currentPasswordRequiredToChangeEmail=Your current password is required to change your email
+tooManyLoginFailures=Too many failed logins. Please wait a few minutes before trying again.

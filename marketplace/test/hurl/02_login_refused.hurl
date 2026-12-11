@@ -1,8 +1,15 @@
 # Invalid logins are refused (the login page is displayed again with an error).
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 # Existing account, wrong password
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: {{customer_email}}
@@ -15,6 +22,7 @@ body contains "id=\"login_form\""
 # Unknown account
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: nobody-unknown@example.com
@@ -26,6 +34,7 @@ body contains "alert alert-danger"
 # Empty fields
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email:
