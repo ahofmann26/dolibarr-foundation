@@ -17,11 +17,21 @@
  * or see https://www.gnu.org/
  */
 
-session_start(); // start session
+// Start the session with hardened cookie flags
+if (session_status() != PHP_SESSION_ACTIVE) {
+	ini_set('session.cookie_httponly', '1');
+	ini_set('session.use_strict_mode', '1');
+	ini_set('session.cookie_samesite', 'Lax');
+	if (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] != 'off') {
+		ini_set('session.cookie_secure', '1');
+	}
+	session_start(); // start session
+}
 require "../../../../../../../master.inc.php";
 include_once DOL_DOCUMENT_ROOT . '/product/class/product.class.php';
 include_once DOL_DOCUMENT_ROOT.'/website/class/website.class.php';
 include_once DOL_DOCUMENT_ROOT . '/core/lib/website.lib.php';
+include_once DOL_DOCUMENT_ROOT . '/categories/class/categorie.class.php';
 
 $website_id = getDolGlobalInt("MARKETPLACE_WEBSITE_ID");
 
@@ -36,7 +46,8 @@ $product_id = GETPOST('product_id', 'int');
 $product_thumb = GETPOST('product_thumb');
 $product_qty = GETPOST('product_quantity', 'int');
 
-if($product_id && $product_qty) {
+// Only a positive quantity of a module on sale of the marketplace can be added
+if ($product_id && $product_qty >= 1) {
 
     /*foreach($_POST as $key => $value){
         $new_product[$key] = $value;
@@ -44,6 +55,26 @@ if($product_id && $product_qty) {
 
 	$object = new Product($db);
 	$get_product = $object->fetch($product_id);
+	if ($get_product <= 0 || $object->status <= 0) {
+		dol_syslog("You try to include a product that does not exist or is not on sale", LOG_WARNING);
+		die(json_encode(array('items' => (isset($_SESSION['products']) ? count($_SESSION['products']) : 0))));
+	}
+	$cat = new Categorie($db);
+	$allcategoriesInMarketplace = $cat->get_full_arbo('product', getDolGlobalInt('MARKETPLACE_ROOT_CATEGORY_ID'), 1, 'none');
+	$allcategoriesOfProduct = $cat->containing($object->id, 'product', 'id');
+	$isAMarketplaceProduct = 0;
+	if (is_array($allcategoriesInMarketplace) && is_array($allcategoriesOfProduct)) {
+		foreach ($allcategoriesOfProduct as $category) {
+			if (array_key_exists($category, $allcategoriesInMarketplace)) {
+				$isAMarketplaceProduct = 1;
+				break;
+			}
+		}
+	}
+	if (!$isAMarketplaceProduct) {
+		dol_syslog("You try to include a product that is not a product of the marketplace", LOG_WARNING);
+		die(json_encode(array('items' => (isset($_SESSION['products']) ? count($_SESSION['products']) : 0))));
+	}
 
     $new_product['product_id'] = $object->id;
     $new_product['product_thumb'] = $product_thumb;
@@ -70,14 +101,14 @@ if($product_id && $product_qty) {
             <i class="icon-ok"></i> '.$langs->trans("productAddedToCart").'
         </h2>
         <div class="product-image-container layer_cart_img">
-            <img class="layer_cart_img img-responsive" src="'.$product_thumb.'" alt="Subtotal V3" title="'.$object->label.'">
+            <img class="layer_cart_img img-responsive" src="'.dolPrintHTMLForAttributeUrl($product_thumb).'" alt="Subtotal V3" title="'.dolPrintHTMLForAttribute($object->label).'">
         </div>
         <div id="layer_cart_product_info">
-            <span id="layer_cart_product_title" class="product-name">'.$object->label.'</span>
+            <span id="layer_cart_product_title" class="product-name">'.dolPrintHTML($object->label).'</span>
             <span id="layer_cart_product_attributes"></span>
             <div>
             <strong class="dark">'.$langs->trans("quantity").'</strong>
-            <span id="layer_cart_product_quantity">'.$product_qty.'</span>
+            <span id="layer_cart_product_quantity">'.((int) $product_qty).'</span>
             </div>
             <div>
             <strong class="dark">'.$langs->trans("total").'</strong>
@@ -89,7 +120,7 @@ if($product_id && $product_qty) {
 
 }
 
-if(isset($_POST['load_cart']) && $_POST['load_cart'] == 1)
+if (GETPOSTINT('load_cart') == 1)
 {
     if(isset($_SESSION['products']) && count($_SESSION['products'])>0){ //if we have session variable
         $cart_box = '';
@@ -97,13 +128,13 @@ if(isset($_POST['load_cart']) && $_POST['load_cart'] == 1)
         foreach($_SESSION['products'] as $cart_product){ //loop though items and prepare html content
 
             $cart_box .= "<dl class=\"products\">
-                <dt class=\"item\" data-id=\"cart_block_product_" . $cart_product['product_id'] . "\" style=\"display: block;\">
-                    <a class=\"cart-images\" href=\"product.php?id=" . $cart_product['product_id'] . "\" title=\"" . $cart_product['product_name'] . "\"><img src=\"" . $cart_product['product_thumb'] . "\" alt=\"" . $cart_product['product_name'] . "\"></a>
+                <dt class=\"item\" data-id=\"cart_block_product_" . ((int) $cart_product['product_id']) . "\" style=\"display: block;\">
+                    <a class=\"cart-images\" href=\"product.php?id=" . ((int) $cart_product['product_id']) . "\" title=\"" . dolPrintHTMLForAttribute($cart_product['product_name']) . "\"><img src=\"" . dolPrintHTMLForAttributeUrl($cart_product['product_thumb']) . "\" alt=\"" . dolPrintHTMLForAttribute($cart_product['product_name']) . "\"></a>
                     <div class=\"cart-info\">
-                        <div class=\"product-name\"><span class=\"quantity-formated\"><span class=\"quantity\">" . $cart_product['product_qty'] . "</span>&nbsp;x&nbsp;</span><a href=\"product.php?id=" . $cart_product['product_id'] . "\" title=\"" . $cart_product['product_name'] . "\" class=\"cart_block_product_name truncate3\">" . $cart_product['product_name'] . "</a></div>
+                        <div class=\"product-name\"><span class=\"quantity-formated\"><span class=\"quantity\">" . ((int) $cart_product['product_qty']) . "</span>&nbsp;x&nbsp;</span><a href=\"product.php?id=" . ((int) $cart_product['product_id']) . "\" title=\"" . dolPrintHTMLForAttribute($cart_product['product_name']) . "\" class=\"cart_block_product_name truncate3\">" . dolPrintHTML($cart_product['product_name']) . "</a></div>
                         <span class=\"price\">" . price($cart_product['product_price']) . " €</span>
                     </div>
-                    <span class=\"remove_link\"><a rel=\"nofollow\" class=\"ajax_cart_block_remove_link\" href=\"\" data-code=\"" . $cart_product['product_id'] . "\"> </a></span>
+                    <span class=\"remove_link\"><a rel=\"nofollow\" class=\"ajax_cart_block_remove_link\" href=\"\" data-code=\"" . ((int) $cart_product['product_id']) . "\"> </a></span>
                 </dt>
             </dl>";
 
@@ -134,7 +165,7 @@ if(isset($_POST['load_cart']) && $_POST['load_cart'] == 1)
     }
 }
 
-if(isset($_POST['load_popup_products_html']) && $_POST['load_popup_products_html'] == 1)
+if (GETPOSTINT('load_popup_products_html') == 1)
 {
     if(isset($_SESSION['products']) && count($_SESSION['products'])>0){ //if we have session variable
         $total = 0;
@@ -178,9 +209,9 @@ if(isset($_POST['load_popup_products_html']) && $_POST['load_popup_products_html
 
 
 //Remove item from shopping cart
-if(isset($_GET['remove_code']) && isset($_SESSION['products']))
+if(GETPOSTISSET('remove_code') && isset($_SESSION['products']))
 {
-    $product_code   = $_GET['remove_code']; //get the product code to remove
+    $product_code   = GETPOSTINT('remove_code'); //get the product code to remove
 
     if(isset($_SESSION['products'][$product_code]))
     {
