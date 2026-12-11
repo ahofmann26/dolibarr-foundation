@@ -18,7 +18,8 @@ HTTP 200
 [Asserts]
 body contains "alert alert-danger"
 
-# Unknown email
+# Unknown email: same answer than for an existing account (security review F11, no user enumeration).
+# No email is sent and nothing is changed.
 POST {{base_url}}/forgot-password.php
 [FormParams]
 csrf_token: {{csrf_token}}
@@ -26,8 +27,8 @@ action: resetpassword
 email: nobody-unknown@example.com
 HTTP 200
 [Asserts]
-body contains "alert alert-danger"
-body contains "This email does not exist"
+body not contains "alert alert-danger"
+body contains "An email has been sent"
 
 # Invalid reset token
 GET {{base_url}}/forgot-password.php?token=invalidtoken
