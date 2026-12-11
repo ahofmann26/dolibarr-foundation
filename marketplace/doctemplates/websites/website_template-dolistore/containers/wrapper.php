@@ -129,10 +129,11 @@ if (getDolGlobalString('MAIN_DISABLE_FORCE_SAVEAS_WEBSITE')) {
 
 // Define mime type
 $type = 'application/octet-stream';
-if (GETPOSTISSET('type')) {
-	$type = GETPOST('type', 'alpha');
-} else {
-	$type = dol_mimetype($original_file);
+// Security: the type is never taken from the URL (type=text/html would render an uploaded file as a page of the site)
+$type = dol_mimetype($original_file);
+// Security: a public shared file that a browser can execute (html, svg, xml, js) is always downloaded, never rendered
+if (!empty($hashp) && preg_match('/(html|svg|xml|javascript)/i', $type)) {
+	$attachment = true;
 }
 
 // Security: Delete string ../ into $original_file
