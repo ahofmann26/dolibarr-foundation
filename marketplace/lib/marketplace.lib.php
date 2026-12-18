@@ -143,11 +143,14 @@ function marketplaceValidationKeys()
 		'disclaimer' => 'marketplace_disclaimer_message',
 		'submitted' => 'marketplace_submitted',
 		'reason' => 'marketplace_reason_disabled',
+		'duplicateofcore' => 'marketplace_duplicate_of_core',
 		'duplicateof' => 'marketplace_duplicate_of',
 		'forkof' => 'marketplace_fork_of',
 		'law' => 'marketplace_law_violation',
 		'stopearning' => 'marketplace_date_stop_earning',
 		'coresource' => 'marketplace_allow_source_in_core',
+		'aiscore' => 'marketplace_ai_control_score',
+		'aidetail' => 'marketplace_ai_analysis_detail',
 	);
 }
 
@@ -162,6 +165,47 @@ function marketplaceCol($alias)
 {
 	$keys = marketplaceValidationKeys();
 	return 'ef.'.$keys[$alias];
+}
+
+/**
+ * Get the SQL condition that is true when a module with a deactivation reason was submitted again for approval after
+ * its last refusal or unpublication (event MKT_REFUSE or MKT_UNPUBLISH). For queries using the aliases "p" and "ef".
+ * The reason is kept to help the validation of the new request. Never NULL, so it can be negated.
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlResubmitted()
+{
+	$efSub = marketplaceCol('submitted');
+	$sqlLastRefusal = "SELECT MAX(a.datep) FROM ".MAIN_DB_PREFIX."actioncomm as a";
+	$sqlLastRefusal .= " WHERE a.fk_element = p.rowid AND a.elementtype = 'product' AND a.code IN ('MKT_REFUSE', 'MKT_UNPUBLISH')";
+	// With no refusal event (refusal made before the events were recorded), the module stays refused
+	return "(".$efSub." IS NOT NULL AND ".$efSub." > COALESCE((".$sqlLastRefusal."), ".$efSub."))";
+}
+
+/**
+ * Get the SQL condition of the modules pending validation: not on sale, with a request date, and with no deactivation
+ * reason or submitted again after their last refusal. For queries using the aliases "p" (product) and "ef" (extrafields).
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlPending()
+{
+	$efSub = marketplaceCol('submitted');
+	$efReason = marketplaceCol('reason');
+	return "(p.tosell = 0 AND ".$efSub." IS NOT NULL AND (".$efReason." IS NULL OR ".$efReason." = '' OR ".marketplaceSqlResubmitted()."))";
+}
+
+/**
+ * Get the SQL condition of the modules refused or unpublished: not on sale, with a deactivation reason, and not
+ * submitted again since. For queries using the aliases "p" (product) and "ef" (extrafields).
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlRefused()
+{
+	$efReason = marketplaceCol('reason');
+	return "(p.tosell = 0 AND ".$efReason." IS NOT NULL AND ".$efReason." <> '' AND NOT ".marketplaceSqlResubmitted().")";
 }
 
 /**
@@ -338,6 +382,33 @@ function marketplaceGetFiles($product)
 }
 
 /**
+ * Get the name of the image used as cover of a module on the website.
+ * Same rule as getCoverPhoto() of the website: among the public files of the module whose name contains
+ * "image_cover", the one with the lowest position.
+ *
+ * @param  Product $product Product (service) object
+ * @return string           File name of the cover image, '' if there is no cover image
+ */
+function marketplaceGetCoverFileName($product)
+{
+	require_once DOL_DOCUMENT_ROOT.'/core/lib/website.lib.php';
+
+	$cover = '';
+	$minPosition = 0;
+	foreach (getPublicFilesOfObject($product) as $file) {
+		if (strpos($file['filename'], 'image_cover') === false) {
+			continue;
+		}
+		$position = is_numeric($file['position']) ? (int) $file['position'] : PHP_INT_MAX;
+		if ($cover === '' || $position < $minPosition) {
+			$cover = $file['filename'];
+			$minPosition = $position;
+		}
+	}
+	return $cover;
+}
+
+/**
  * Run all the validation checks of a module (service).
  *
  * Levels:
@@ -414,9 +485,16 @@ function marketplaceValidationChecks($db, $product)
 
 	// Price and validity duration (a free module with a price of 0 is allowed)
 	$add($langs->trans('CheckPrice'), (!is_null($product->price) || marketplaceExtra($product, 'compprice') !== '') ? 'ok' : 'warning', price($product->price), 'The price is missing.');
+	// Validity duration (in days) is mandatory and must be a lifetime access (0) or at least the minimum of the setup (0 = no minimum)
 	$duration = marketplaceExtra($product, 'duration');
 	$hasDuration = !is_null($duration) && $duration !== '';
-	$add($langs->trans('CheckValidity'), $hasDuration ? 'ok' : 'error', $hasDuration ? ((int) $duration === 0 ? $langs->trans('lifeTimeAccess') : (string) $duration) : '', 'The validity duration is missing.');
+	$minDuration = getDolGlobalInt('MARKETPLACE_MIN_VALIDITY_DURATION', 365);
+	$durationOk = ($hasDuration && ((int) $duration === 0 || (int) $duration >= $minDuration));
+	$durationDetail = $hasDuration ? ((int) $duration === 0 ? $langs->trans('lifeTimeAccess') : ((int) $duration).' '.$langs->trans('days')) : '';
+	if ($minDuration > 0) {
+		$durationDetail .= ($durationDetail !== '' ? ' ' : '').'('.$langs->trans('ValidityMinimum', $minDuration.' '.$langs->trans('days')).')';
+	}
+	$add($langs->trans('CheckValidity'), $durationOk ? 'ok' : 'error', $durationDetail, $hasDuration ? 'The validity duration must be at least '.$minDuration.' days (or 0 for a lifetime access).' : 'The validity duration is missing.');
 
 	$sellers = marketplaceGetSellers($db, $product->id);
 	$add($langs->trans('CheckSeller'), count($sellers) == 1 ? 'ok' : (count($sellers) > 1 ? 'warning' : 'error'), count($sellers).' vendeur(s)');
@@ -491,7 +569,8 @@ function marketplaceGetQuickReasons()
 		'QuickReason_Desc' => 'The description is missing or too short.',
 		'QuickReason_Translations' => 'Translations are incomplete (FR, EN, DE, IT, ES).',
 		'QuickReason_Versions' => 'The Dolibarr/PHP version information is missing or inconsistent.',
-		'QuickReason_Duplicate' => 'This module is a copy of an existing module.',
+		'QuickReason_Duplicate' => 'This module is a duplicate of an existing module.',
+		'QuickReason_Fork' => 'This module is a fork of an existing module.',
 		'QuickReason_Quality' => 'The module does not meet our quality requirements.',
 		'QuickReason_Legal' => 'The module violates the marketplace rules or the law.',
 	);
@@ -502,8 +581,8 @@ function marketplaceGetQuickReasons()
  * Used for the previous/next navigation of the validation card.
  *
  * Lists:
- * - pending : not on sale and no reason set (waiting for validation)
- * - refused : not on sale and a reason is set (refused or unpublished)
+ * - pending : not on sale, with a request date, and no reason set or submitted again after the refusal (waiting for validation)
+ * - refused : not on sale and a reason is set, and not submitted again since (refused or unpublished)
  * - online  : on sale
  *
  * @param  DoliDB $db   Database handler
@@ -513,14 +592,13 @@ function marketplaceGetQuickReasons()
 function marketplaceGetListIds($db, $mode)
 {
 	$efSub = marketplaceCol('submitted');
-	$efReason = marketplaceCol('reason');
 	$catIds = marketplaceGetCategoryIds($db);
 	if (empty($catIds)) {
 		return array();
 	}
 	$conds = array(
-		'pending' => "p.tosell = 0 AND (".$efReason." IS NULL OR ".$efReason." = '') AND ".$efSub." IS NOT NULL",
-		'refused' => "p.tosell = 0 AND ".$efReason." IS NOT NULL AND ".$efReason." <> ''",
+		'pending' => marketplaceSqlPending(),
+		'refused' => marketplaceSqlRefused(),
 		'online' => "p.tosell = 1",
 	);
 	$cond = isset($conds[$mode]) ? $conds[$mode] : $conds['pending'];

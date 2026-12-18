@@ -69,7 +69,7 @@ require_once DOL_DOCUMENT_ROOT.'/website/class/website.class.php';
 //require_once "../class/myclass.class.php";
 
 // Translations
-$langs->loadLangs(array("admin", "marketplace@marketplace"));
+$langs->loadLangs(array("admin", "companies", "products", "members", "marketplace@marketplace"));
 
 // Initialize technical object to manage hooks of page. Note that conf->hooks_modules contains array of hook context
 $hookmanager->initHooks(array('marketplacesetup', 'globalsetup'));
@@ -194,6 +194,24 @@ $itemmaxnewmodules->defaultFieldValue = '5';
 $itemmaxnewmodules->cssClass = 'width50';
 $itemmaxnewmodules->helpText = $langs->trans("MARKETPLACE_MAX_NEW_MODULES_ON_30_DAYS_HELP");
 
+// Setup conf for the maximum number of modules a seller can have pending for approval
+$itemmaxpendingmodules = $formSetup->newItem('MARKETPLACE_MAX_MODULES_PENDING_APPROVAL');
+$itemmaxpendingmodules->defaultFieldValue = '0';
+$itemmaxpendingmodules->cssClass = 'width50';
+$itemmaxpendingmodules->helpText = $langs->trans("MARKETPLACE_MAX_MODULES_PENDING_APPROVAL_HELP");
+
+// Setup conf for the default validity duration (in days) proposed by the website when a seller submits a new module
+$itemdefaultvalidity = $formSetup->newItem('MARKETPLACE_DEFAULT_DURATION');
+$itemdefaultvalidity->defaultFieldValue = '730';
+$itemdefaultvalidity->cssClass = 'width50';
+$itemdefaultvalidity->helpText = $langs->trans("MARKETPLACE_DEFAULT_DURATION_HELP");
+
+// Setup conf for the minimum validity duration (in days) of the access to updates and downloads of a module
+$itemminvalidity = $formSetup->newItem('MARKETPLACE_MIN_VALIDITY_DURATION');
+$itemminvalidity->defaultFieldValue = '365';
+$itemminvalidity->cssClass = 'width50';
+$itemminvalidity->helpText = $langs->trans("MARKETPLACE_MIN_VALIDITY_DURATION_HELP");
+
 // Setup conf to show a message on the page to submit a new module (the page is reloaded on change to show or hide the message field)
 $itemshowmessage = $formSetup->newItem('MARKETPLACE_SHOW_MESSAGE_ON_NEW_MODULE_PAGE')->setAsYesNo();
 $itemshowmessage->fieldParams['forcereload'] = 1;
@@ -301,6 +319,7 @@ $formSetup->newItem('MARKETPLACE_SELLERS_ORDER_CONFIRMATION_TEMPLATE')->setAsEma
 $formSetup->newItem('additionalProductInCard')->setAsTitle();
 
 $additionalProductInCard = $formSetup->newItem('MARKETPLACE_ADDITIONAL_PRODUCT_IN_CART_ID')->setAsProduct();
+$additionalProductInCard->cssClass = 'maxwidth500';
 
 $additionalProductPricePercent = $formSetup->newItem('MARKETPLACE_ADDITIONAL_PRODUCT_TOTAL_PERCENT');
 $additionalProductPricePercent->fieldAttr['placeholder'] = '%';
@@ -310,7 +329,8 @@ $additionalProductCountries->fieldAttr['placeholder'] = 'fr,es,be,it,...';
 
 // Setup configuration for "Product for Shipping Fees"
 $formSetup->newItem('MARKETPLACE_SHIPPING_FEES_PRODUCT')->setAsTitle();
-$formSetup->newItem('MARKETPLACE_SHIPPING_FEES_PRODUCT_ID')->setAsProduct();
+$itemshippingfeesproduct = $formSetup->newItem('MARKETPLACE_SHIPPING_FEES_PRODUCT_ID')->setAsProduct();
+$itemshippingfeesproduct->cssClass = 'maxwidth500';
 
 // Setup conf others
 $formSetup->newItem('otherSetups')->setAsTitle();
@@ -321,7 +341,8 @@ if (method_exists($itemminprice, 'setAsPrice')) {
 $itemMinimumAmountForPayment->defaultFieldValue = '50';
 
 // Setup conf for the product to use on supplier invoices of commission requests
-$formSetup->newItem('MARKETPLACE_COMMISSION_REQUEST_SUPPLIER_INVOICE_PRODUCT_ID')->setAsProduct();
+$itemcommissionproduct = $formSetup->newItem('MARKETPLACE_COMMISSION_REQUEST_SUPPLIER_INVOICE_PRODUCT_ID')->setAsProduct();
+$itemcommissionproduct->cssClass = 'maxwidth500';
 
 /*
 // Setup conf MARKETPLACE_MYPARAM10

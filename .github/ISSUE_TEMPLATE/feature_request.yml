@@ -1,0 +1,45 @@
+name: Feature request
+description: Suggest a new idea for this project
+labels: ["Enhancement"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is a template to help you report good issues. You may use [Github Markdown](https://help.github.com/articles/getting-started-with-writing-and-formatting-on-github/) syntax to format your issue report.
+        If your issue is related to an existing feature still in development or experimental, try to complete an existing issue and wait the developers finish their work or submit a PR to complete the work yourself.
+        To follow large tasks, use the template Discussion instead.
+
+  - type: textarea
+    id: feature-request
+    attributes:
+      label: Feature Request
+      description: Short description
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Module
+      description: Concerned module (choose "other" for the communication resources, the documentation, ...)
+      multiple: false
+      options:
+        - --Please select a module--
+        - marketplace (DoliStore)
+        - captureserver
+        - other
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: Verbose description
+
+  - type: textarea
+    id: suggested-implementation
+    attributes:
+      label: Suggested implementation
+      description: Verbose description
