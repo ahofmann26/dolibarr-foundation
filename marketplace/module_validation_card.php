@@ -117,12 +117,20 @@ $ids = marketplaceGetListIds($db, $mode);
 $pos = array_search((int) $object->id, $ids, true);
 $prevId = ($pos !== false && $pos > 0) ? $ids[$pos - 1] : 0;
 $nextId = ($pos !== false && isset($ids[$pos + 1])) ? $ids[$pos + 1] : 0;
-$urlList = dol_buildpath('/marketplace/module_validation.php', 1).'?mode='.$mode;
+$urlList = dol_buildpath('/marketplace/module_validation.php', 1).'?mode='.$mode.'&restore_lastsearch_values=1';
 $urlCard = dol_buildpath('/marketplace/module_validation_card.php', 1).'?mode='.$mode.'&id=';
 
 /*
  *  Actions
  */
+
+// Jump directly to the module at the given position in the list (position input of the navigation bar)
+$gotoPos = GETPOSTINT('goto');
+if ($gotoPos > 0 && $gotoPos <= count($ids)) {
+	header("Location: ".$urlCard.$ids[$gotoPos - 1]);
+	exit;
+}
+
 if ($action == 'update_extras' && $_SERVER['REQUEST_METHOD'] == 'POST') {
 	if (!$canValidate || !in_array($attribute, $editableExtraKeys, true)) {
 		accessforbidden();
@@ -209,10 +217,23 @@ if (in_array($action, array('validate', 'refuse', 'unpublish')) && $_SERVER['REQ
 		} else {
 			// Clear the previous reason, then put the service on sale
 			$object->array_options[$reasonKey] = '';
-			$object->insertExtraFields();
-			$object->setStatut(1, null, 'product', 'PRODUCT_MODIFY', 'tosell');
-			marketplaceLogValidationAction($db, $user, $object, 'MKT_VALIDATE', 'Module published: '.$object->ref);
-			setEventMessages($langs->trans("ModulePublished"), null, 'mesgs');
+			$result = $object->updateExtraField($mktKeys['reason'], null, $user);
+			if ($result < 0) {
+				setEventMessages($object->error, $object->errors, 'errors');
+				$error++;
+			} else {
+				$object->setStatut(1, null, 'product', 'PRODUCT_MODIFY', 'tosell');
+				marketplaceLogValidationAction($db, $user, $object, 'MKT_VALIDATE', 'Module published: '.$object->ref);
+				if (GETPOSTINT('sendmail')) {
+					$err = marketplaceSendValidationMail($db, $object, $action, $reason);
+					if ($err) {
+						setEventMessages($langs->trans("MailNotSent").' : '.$err, null, 'warnings');
+					} else {
+						setEventMessages($langs->trans("MailSent"), null, 'mesgs');
+					}
+				}
+				setEventMessages($langs->trans("ModulePublished"), null, 'mesgs');
+			}
 		}
 	} else {
 		// Refuse or unpublish: a reason is mandatory
@@ -220,20 +241,25 @@ if (in_array($action, array('validate', 'refuse', 'unpublish')) && $_SERVER['REQ
 			setEventMessages($langs->trans("ReasonRequired"), null, 'errors');
 			$error++;
 		} else {
-			// The extrafield is limited to 255 characters, the email keeps the full text
-			$object->array_options[$reasonKey] = dol_trunc($reason, 255, 'right', 'UTF-8', 1);
-			$object->insertExtraFields();
-			if ($object->status) {
-				$object->setStatut(0, null, 'product', 'PRODUCT_MODIFY', 'tosell');
-			}
-			$code = ($action == 'refuse') ? 'MKT_REFUSE' : 'MKT_UNPUBLISH';
-			marketplaceLogValidationAction($db, $user, $object, $code, ucfirst($action).': '.$object->ref.' - '.$reason);
-			if (GETPOSTINT('sendmail')) {
-				$err = marketplaceSendValidationMail($db, $object, $action, $reason);
-				if ($err) {
-					setEventMessages($langs->trans("MailNotSent").' : '.$err, null, 'warnings');
-				} else {
-					setEventMessages($langs->trans("MailSent"), null, 'mesgs');
+			// The extrafield is limited to MARKETPLACE_REASON_MAXLENGTH characters, the email keeps the full text
+			$object->array_options[$reasonKey] = dol_trunc($reason, MARKETPLACE_REASON_MAXLENGTH, 'right', 'UTF-8', 1);
+			$result = $object->updateExtraField($mktKeys['reason'], null, $user);
+			if ($result < 0) {
+				setEventMessages($object->error, $object->errors, 'errors');
+				$error++;
+			} else {
+				if ($object->status) {
+					$object->setStatut(0, null, 'product', 'PRODUCT_MODIFY', 'tosell');
+				}
+				$code = ($action == 'refuse') ? 'MKT_REFUSE' : 'MKT_UNPUBLISH';
+				marketplaceLogValidationAction($db, $user, $object, $code, ucfirst($action).': '.$object->ref.' - '.$reason, $reason);
+				if (GETPOSTINT('sendmail')) {
+					$err = marketplaceSendValidationMail($db, $object, $action, $reason);
+					if ($err) {
+						setEventMessages($langs->trans("MailNotSent").' : '.$err, null, 'warnings');
+					} else {
+						setEventMessages($langs->trans("MailSent"), null, 'mesgs');
+					}
 				}
 			}
 		}
@@ -262,7 +288,7 @@ $sellers = marketplaceGetSellers($db, $object->id);
 $nbErr = 0;
 $nbWarn = 0;
 $reasonsErr = array();
-$reasonsAll = array();
+$reasonsWarn = array();
 foreach ($checks as $c) {
 	if ($c['level'] == 'error') {
 		$nbErr++;
@@ -270,11 +296,50 @@ foreach ($checks as $c) {
 		$nbWarn++;
 	}
 	if ($c['level'] != 'ok' && $c['reason'] !== '') {
-		$reasonsAll[] = '- '.$c['reason'];
+		// Include the detail (technical info like file name, count, versions) after the reason, stripped of HTML tags (it may contain links)
+		$text = '- '.$c['reason'];
+		if (isset($c['detail']) && trim((string) $c['detail']) !== '') {
+			$text .= ' ('.trim(dol_string_nohtmltag((string) $c['detail'])).')';
+		}
 		if ($c['level'] == 'error') {
-			$reasonsErr[] = '- '.$c['reason'];
+			$reasonsErr[] = $text;
+		} elseif ($c['level'] == 'warning') {
+			$reasonsWarn[] = $text;
 		}
 	}
+}
+
+// Add AI issues to the quick fill reasons
+$aiDetail = (string) marketplaceExtra($object, 'aidetail');
+$report = null;
+if ($aiDetail !== '') {
+	$report = json_decode($aiDetail, true);
+	if (!is_array($report) || (!isset($report['checks']) && !isset($report['error']))) {
+		$report = null;
+	}
+}
+foreach (marketplaceGetAiAnalysisIssues($report, array('blocking', 'warning')) as $issue) {
+	if ($issue['level'] == 'blocking') {
+		$reasonsErr[] = $issue['text'];
+	} else {
+		$reasonsWarn[] = $issue['text'];
+	}
+}
+
+// Build texts with section headers for the quick fill buttons
+$textFillErrors = '';
+if (count($reasonsErr)) {
+	$textFillErrors = $langs->trans("FailedBlockingRules")."\n".implode("\n", $reasonsErr);
+}
+$textFillAll = '';
+if (count($reasonsErr)) {
+	$textFillAll .= $langs->trans("FailedBlockingRules")."\n".implode("\n", $reasonsErr);
+}
+if (count($reasonsWarn)) {
+	if ($textFillAll !== '') {
+		$textFillAll .= "\n\n";
+	}
+	$textFillAll .= $langs->trans("FailedWarningRules")."\n".implode("\n", $reasonsWarn);
 }
 
 /**
@@ -301,7 +366,7 @@ $row = function ($label, $value) {
 llxHeader('', $langs->trans($page_name).' '.$object->ref, '', '', 0, 0, '', '', '', 'mod-marketplace page-validation-card');
 
 // Subheader
-$linkback = '<a href="'.dol_buildpath('/marketplace/module_validation.php', 1).'">'.img_picto($langs->trans("BackToList"), 'back', 'class="pictofixedwidth"').'<span class="hideonsmartphone">'.$langs->trans("BackToList").'</span></a>';
+$linkback = '<a href="'.$urlList.'">'.img_picto($langs->trans("BackToList"), 'back', 'class="pictofixedwidth"').'<span class="hideonsmartphone">'.$langs->trans("BackToList").'</span></a>';
 
 print load_fiche_titre($langs->trans($page_name).' : '.$object->ref, $linkback, 'fa-puzzle-piece');
 
@@ -309,6 +374,8 @@ print '<style>
 #mkt-nav{position:sticky;top:0;z-index:50;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 10px;margin-bottom:12px;background:var(--colorbacktitle1,#e9eaed);border:1px solid var(--colorbordertitle,#ccc);border-radius:4px}
 #mkt-nav .sep{border-left:1px solid #bbb;height:20px}
 #mkt-nav .mkt-navlink{margin:0 8px}
+#mkt-nav #mkt-nav-goto{display:flex;align-items:center;gap:4px;margin:0}
+#mkt-nav .mkt-nav-pos{width:55px;padding:1px 4px}
 .mkt-anchor{scroll-margin-top:60px}
 .mkt-cols{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start}
 .mkt-cols > div{min-width:0}
@@ -342,7 +409,18 @@ print '<div id="mkt-nav">';
 print '<a class="button smallpaddingimp" href="'.$urlList.'">'.img_picto('', 'back', 'class="pictofixedwidth"').$langs->trans("BackToList").'</a>';
 print '<span class="sep"></span>';
 print $prevId ? '<a class="button smallpaddingimp" href="'.$urlCard.$prevId.'">&laquo; '.$langs->trans("Previous").'</a>' : '<span class="button smallpaddingimp opacitymedium">&laquo; '.$langs->trans("Previous").'</span>';
-print '<b>'.($pos !== false ? ($pos + 1).' / '.count($ids) : '-').'</b>';
+// Position in the list into an input, to jump directly to another module of the list
+if ($pos !== false) {
+	print '<form method="GET" action="'.dolPrintHTMLForAttributeUrl(dol_buildpath('/marketplace/module_validation_card.php', 1)).'" id="mkt-nav-goto">';
+	print '<input type="hidden" name="id" value="'.$object->id.'">';
+	print '<input type="hidden" name="mode" value="'.dolPrintHTMLForAttribute($mode).'">';
+	print '<input type="number" name="goto" class="mkt-nav-pos" min="1" max="'.count($ids).'" value="'.($pos + 1).'" title="'.dolPrintHTMLForAttribute($langs->trans("GoToModuleAtPosition")).'">';
+	print '<span>/ '.count($ids).'</span>';
+	print '<button type="submit" title="'.dolPrintHTMLForAttribute($langs->trans("GoToModuleAtPosition")).'">'.img_picto($langs->trans("GoToModuleAtPosition"), 'fa-arrow-right').'</button>';
+	print '</form>';
+} else {
+	print '<b>-</b>';
+}
 print $nextId ? '<a class="button smallpaddingimp" href="'.$urlCard.$nextId.'">'.$langs->trans("Next").' &raquo;</a>' : '<span class="button smallpaddingimp opacitymedium">'.$langs->trans("Next").' &raquo;</span>';
 print '<span class="sep"></span>';
 foreach (array('mkt-infos' => 'Infos', 'mkt-files' => 'Files', 'mkt-desc' => 'Description', 'mkt-actions' => 'ModuleActions', 'mkt-checks' => 'ValidationChecks') as $anchor => $lab) {
@@ -414,7 +492,6 @@ foreach (array('duplicateofcore' => 'DuplicateOfCoreFeature', 'duplicateof' => '
 	print $row($langs->trans($lab), $html);
 }
 print $row($langs->trans("LawViolation"), $e('law'));
-print $row($langs->trans("LastReasonDisabled"), dol_nl2br(dolPrintText(marketplaceExtra($object, 'reason'))));
 print '</table><br>';
 
 // Files attached to the service
@@ -487,7 +564,6 @@ if ($canValidate) {
 	print '<tr class="oddeven"><td>';
 	// AI control score of the module (a module with a score lower than or equal to 50 is not validated), with a "?" picto to show the validation rules (doc/dolistore_rules.md) in a popup
 	$aiScore = marketplaceExtra($object, 'aiscore');
-	$aiDetail = (string) marketplaceExtra($object, 'aidetail');
 	$showAiDetail = (!is_null($aiScore) && $aiScore !== '' && $aiDetail !== '');
 	$rulesFile = dol_buildpath('/marketplace/doc/dolistore_rules.md', 0);
 	$rulesHtml = '';
@@ -508,7 +584,9 @@ if ($canValidate) {
 		}
 		print '</td><td>';
 	} else {
-		print dolGetBadge($langs->trans("AIControlScore"), price(price2num($aiScore, 2), 0, $langs, 0, 0, -2).' / 100', ((float) $aiScore <= 50 ? 'danger' : 'success'));
+		// Badge color: red if the score is <= 50, orange (warning) if > 50 and < 75, green (success) if >= 75
+		$aiScoreNum = (float) $aiScore;
+		print dolGetBadge($langs->trans("AIControlScore"), price(price2num($aiScore, 2), 0, $langs, 0, 0, -2).' / 100', ($aiScoreNum <= 50 ? 'danger' : ($aiScoreNum < 75 ? 'warning' : 'success')));
 		print ' <a class="reposition" href="'.dolPrintHTMLForAttributeUrl($urlCard.$object->id.'&action=resetaianalysis&token='.newToken()).'">'.img_picto($langs->trans("ResetAIAnalysis"), 'refresh').'</a>';
 		print '</td><td class="nowraponall">';
 		if ($showAiDetail) {
@@ -520,31 +598,57 @@ if ($canValidate) {
 	print '<tr><td class="nowraponall">';
 	print '<span class="classfortooltip" title="'.dolPrintHTMLForAttribute($langs->trans("AutomaticChecksHelp")).'">'.$langs->trans("ValidationChecks").'</span>';
 	print '</td><td class="nowraponall">';
-	print '<span class="badge badge-status8">'.$nbErr.' '.$langs->trans("Errors").'</span> <span class="badge badge-status1">'.$nbWarn.' '.$langs->trans("Warnings").'</span>';
+	// Gray background when the count is 0, red (errors) / orange (warnings) otherwise (same colors as badge-status8 / badge-status1)
+	print dolGetBadge($langs->trans("Errors"), $nbErr.' '.$langs->trans("Errors"), ($nbErr == 0 ? 'secondary' : 'danger')).' ';
+	print dolGetBadge($langs->trans("Warnings"), $nbWarn.' '.$langs->trans("Warnings"), ($nbWarn == 0 ? 'secondary' : 'warning'));
 	print '</td><td></td></tr>';
 	// Last reason of refusal or unpublication, kept when the module is submitted again, to help the validation of the new request
 	$lastReason = (string) marketplaceExtra($object, 'reason');
+	print '<tr><td class="nowraponall tdtop">'.$langs->trans("LastReasonDisabled").'</td>';
+	print '<td colspan="2" class="tdtop">';
 	if (trim($lastReason) !== '') {
-		print '<tr><td class="nowraponall tdtop">'.$langs->trans("LastReasonDisabled").'</td>';
-		print '<td colspan="2">'.dol_nl2br(dolPrintText($lastReason)).'</td></tr>';
+		$reasonLines = explode("\n", $lastReason);
+		if (count($reasonLines) > 2) {
+			$shortReason = implode("\n", array_slice($reasonLines, 0, 2));
+			$fullReason = $lastReason;
+			print '<div id="mkt-reason-short">'.dol_nl2br(dolPrintText($shortReason)).'</div>';
+			print '<div id="mkt-reason-full" style="display:none">'.dol_nl2br(dolPrintText($fullReason)).'</div>';
+			print '<a href="#" id="mkt-reason-toggle">'.img_picto('', 'view').' '.$langs->trans("SeeAll").'...</a>';
+		} else {
+			print dol_nl2br(dolPrintText($lastReason));
+		}
 	}
+	print '</td></tr>';
+	// Date of last refusal or unpublication
+	$sqlLastRefusalDate = "SELECT MAX(a.datep) as last_date FROM ".MAIN_DB_PREFIX."actioncomm as a";
+	$sqlLastRefusalDate .= " WHERE a.fk_element = ".((int) $object->id)." AND a.elementtype = 'product' AND a.code IN ('MKT_REFUSE', 'MKT_UNPUBLISH')";
+	$resqlLastRefusalDate = $db->query($sqlLastRefusalDate);
+	$lastRefusalDate = null;
+	if ($resqlLastRefusalDate) {
+		$objLastRefusalDate = $db->fetch_object($resqlLastRefusalDate);
+		if ($objLastRefusalDate && $objLastRefusalDate->last_date) {
+			$lastRefusalDate = $db->jdate($objLastRefusalDate->last_date);
+		}
+	}
+	print '<tr><td class="nowraponall">'.$langs->trans("DateLastRefusalOrDeactivation").'</td>';
+	print '<td colspan="2">'.($lastRefusalDate ? dol_print_date($lastRefusalDate, 'dayhour') : '').'</td></tr>';
 	print '</table>';
 
 	// Buttons that fill the reason (from the checks or from predefined texts)
-	print '<div class="opacitymedium">'.$langs->trans("ReasonQuickFill").'</div>';
-	print '<button type="button" class="button smallpaddingimp mkt-fill" data-mode="replace" data-text="'.dol_escape_htmltag(implode("\n", $reasonsAll), 0, 1).'">'.$langs->trans("FillFromAllIssues").' ('.count($reasonsAll).')</button> ';
-	print '<button type="button" class="button smallpaddingimp mkt-fill" data-mode="replace" data-text="'.dol_escape_htmltag(implode("\n", $reasonsErr), 0, 1).'">'.$langs->trans("FillFromErrors").' ('.count($reasonsErr).')</button> ';
+	print '<br><div class="opacitymedium">'.$langs->trans("ReasonQuickFill").'</div>';
+	print '<button type="button" class="button smallpaddingimp mkt-fill" data-mode="replace" data-text="'.dol_escape_htmltag($textFillAll, 0, 1).'">'.$langs->trans("FillFromAllIssues").' ('.(count($reasonsErr) + count($reasonsWarn)).')</button> ';
+	print '<button type="button" class="button smallpaddingimp mkt-fill" data-mode="replace" data-text="'.dol_escape_htmltag($textFillErrors, 0, 1).'">'.$langs->trans("FillFromErrors").' ('.count($reasonsErr).')</button> ';
 	print '<button type="button" class="button smallpaddingimp mkt-fill" data-mode="replace" data-text="">'.$langs->trans("Clear").'</button><br>';
 	foreach (marketplaceGetQuickReasons() as $lab => $txt) {
 		print '<button type="button" class="button smallpaddingimp nobold mkt-reasonbtn mkt-fill" data-mode="append" data-text="'.dol_escape_htmltag('- '.$txt).'">+ '.$langs->trans($lab).'</button>';
 	}
 	print '</td></tr>';
 
-	// Reason (stored in an extrafield limited to 255 characters) and email option
+	// Reason (stored in an extrafield limited to MARKETPLACE_REASON_MAXLENGTH characters) and email option
 	print '<tr class="oddeven"><td>';
-	print '<textarea id="mkt-reason" name="reason" class="centpercent" rows="6" maxlength="255" placeholder="'.dol_escape_htmltag($langs->trans("ReasonPlaceholder")).'">'.dol_escape_htmltag($reason ? $reason : marketplaceExtra($object, 'reason'), 0, 1).'</textarea>';
-	print '<div class="opacitymedium right"><span id="mkt-count">0</span>/255</div>';
-	print '<label><input type="checkbox" name="sendmail" value="1" checked> '.$langs->trans("SendEmailToSeller").'</label>';
+	print '<textarea id="mkt-reason" name="reason" class="centpercent" rows="9" maxlength="'.MARKETPLACE_REASON_MAXLENGTH.'" placeholder="'.dol_escape_htmltag($langs->trans("ReasonPlaceholder")).'">'.dol_escape_htmltag($reason, 0, 1).'</textarea>';
+	print '<div class="opacitymedium right"><span id="mkt-count">0</span>/'.MARKETPLACE_REASON_MAXLENGTH.'</div>';
+	print '<label><input type="checkbox" id="mkt-sendmail" name="sendmail" value="1"> '.$langs->trans("SendEmailToSeller").'</label>';
 	print '</td></tr>';
 
 	// Submit buttons: publish is disabled while a check is in error
@@ -562,7 +666,8 @@ if ($canValidate) {
 (function(){
 	var ta = document.getElementById("mkt-reason");
 	var cnt = document.getElementById("mkt-count");
-	function upd(){ cnt.textContent = ta.value.length; }
+	var sendmail = document.getElementById("mkt-sendmail");
+	function upd(){ cnt.textContent = ta.value.length; sendmail.checked = ta.value.trim() !== ""; }
 	ta.addEventListener("input", upd); upd();
 	document.querySelectorAll(".mkt-fill").forEach(function(b){
 		b.addEventListener("click", function(){
@@ -572,6 +677,15 @@ if ($canValidate) {
 			ta.focus(); upd();
 		});
 	});
+	var reasonToggle = document.getElementById("mkt-reason-toggle");
+	if (reasonToggle) {
+		reasonToggle.addEventListener("click", function(e){
+			e.preventDefault();
+			document.getElementById("mkt-reason-short").style.display = "none";
+			document.getElementById("mkt-reason-full").style.display = "block";
+			this.style.display = "none";
+		});
+	}
 })();
 </script>';
 
@@ -603,9 +717,15 @@ $(document).ready(function() {
 	}
 
 	// Popup with the detail of the AI analysis, opened by the link at the right of the AI control score.
-	// The detail may contain excerpts of code with tags, so it is escaped instead of being stripped by dolPrintText().
+	// The detail is stored as JSON: the report is rendered in HTML (titles in bold and colored, rule codes in bold).
+	// Legacy records (HTML or plain text) are output sanitized by dolPrintHTML().
 	if ($showAiDetail) {
-		print '<div id="mkt-aidetail" style="display:none;white-space:pre-wrap">'.dol_escape_htmltag($aiDetail, 0, 1).'</div>';
+		if (is_array($report) && (isset($report['checks']) || isset($report['error']))) {
+			dol_include_once('/marketplace/class/marketplaceaianalysis.class.php');
+			print '<div id="mkt-aidetail" style="display:none">'.dolPrintHTML(MarketplaceAiAnalysis::renderReportHtml($report)).'</div>';
+		} else {
+			print '<div id="mkt-aidetail" style="display:none">'.dolPrintHTML($aiDetail).'</div>';
+		}
 		print '<script nonce="'.getNonce().'">
 $(document).ready(function() {
 	$("#mkt-aidetail-link").on("click", function(e) {
@@ -625,7 +745,7 @@ $(document).ready(function() {
 print '<table class="noborder centpercent"><tr class="liste_titre"><th id="mkt-checks" class="mkt-anchor">'.$langs->trans("ValidationChecks").'</th><th class="right">'.$langs->trans("Detail").'</th></tr>';
 $icons = array('ok' => img_picto('', 'tick', 'class="pictofixedwidth"'), 'warning' => img_picto('', 'warning', 'class="pictofixedwidth"'), 'error' => img_picto('', 'error', 'class="pictofixedwidth"'));
 foreach ($checks as $c) {
-	print '<tr class="oddeven mkt-lvl-'.$c['level'].'"><td class="minwidth200">'.$icons[$c['level']].dol_escape_htmltag($c['label']).'</td><td class="right opacitymedium wordbreakall">'.dolPrintHTML($c['detail']).'</td></tr>';
+	print '<tr class="oddeven mkt-lvl-'.$c['level'].'"><td class="minwidth200">'.$icons[$c['level']].dol_escape_htmltag($c['label']).'</td><td class="right opacitymedium wordbreakall">'.(empty($c['detailishtml']) ? dolPrintHTML($c['detail']) : $c['detail']).'</td></tr>';
 }
 print '</table>';
 

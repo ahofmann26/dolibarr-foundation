@@ -28,7 +28,8 @@
  * The next module pending validation, or else on sale, that has no AI control score yet is unzipped into the temporary directory of the module,
  * then sent to the AI service set into the setup of the AI module, with the rules of doc/dolistore_rules.md that have
  * the value AI into the column "Verif.". The score and the detail of the analysis are stored into the extrafields
- * marketplace_ai_control_score and marketplace_ai_analysis_detail of the module.
+ * marketplace_ai_control_score and marketplace_ai_analysis_detail of the module (the detail is a structured JSON
+ * report, see buildReportArray(), rendered in HTML by renderReportHtml()).
  */
 class MarketplaceAiAnalysis
 {
@@ -88,9 +89,12 @@ class MarketplaceAiAnalysis
 	const AI_SERVICES_WITH_JSON_RESPONSE = array('mistral', 'chatgpt', 'groq', 'deepseek');
 
 	/**
-	 * Maximum number of characters stored into the extrafield marketplace_ai_analysis_detail
+	 * Maximum size in bytes of the JSON stored into the extrafield marketplace_ai_analysis_detail.
+	 * The column is widened to MEDIUMTEXT (16 MB) at module (re)activation (see modMarketplace.class.php) ;
+	 * this limit is only a safety net against a runaway AI answer. Instances still on a TEXT column (64 KB)
+	 * must run the ALTER TABLE documented in sql/maintenance.md.
 	 */
-	const MAX_DETAIL_SIZE = 60000;
+	const MAX_DETAIL_SIZE = 1000000;
 
 	/**
 	 * Score given when no rule failed (start of the count)
@@ -209,7 +213,7 @@ class MarketplaceAiAnalysis
 			$files = marketplaceGetFiles($tmpproduct);
 			if (empty($files['zips'])) {
 				$skipped[] = $tmpproduct->ref;
-				$this->saveResult($tmpproduct, null, $langs->transnoentitiesnoconv('AIAnalysisNoZipFile', dol_print_date(dol_now(), 'dayhour', 'gmt').' UTC'));
+				$this->saveErrorResult($tmpproduct, $langs->transnoentitiesnoconv('AIAnalysisNoZipFile', dol_print_date(dol_now(), 'dayhour', 'gmt').' UTC'));
 				continue;
 			}
 			$product = $tmpproduct;
@@ -232,7 +236,7 @@ class MarketplaceAiAnalysis
 		$result = $this->analyzeModule($product, $zip, $images, $rules);
 
 		if ($result < 0) {
-			$this->saveResult($product, null, $langs->transnoentitiesnoconv('AIAnalysisFailed', dol_print_date(dol_now(), 'dayhour', 'gmt').' UTC', $this->error));
+			$this->saveErrorResult($product, $langs->transnoentitiesnoconv('AIAnalysisFailed', dol_print_date(dol_now(), 'dayhour', 'gmt').' UTC', $this->error));
 			$this->output .= $langs->trans('MarketplaceAIAnalysisModuleFailed', $product->ref, $product->id);
 			return -1;
 		}
@@ -387,7 +391,12 @@ class MarketplaceAiAnalysis
 
 		$ailabel = method_exists($ai, 'getServiceAndModelLabel') ? $ai->getServiceAndModelLabel('textgeneration') : getDolGlobalString('AI_API_SERVICE');
 		$synthesis = (isset($json['synthesis']) && is_scalar($json['synthesis'])) ? (string) $json['synthesis'] : '';
-		$detail = $this->buildDetailText($product, $zip, $rules, $checks, $scoredata, $synthesis, $ailabel);
+		$report = self::buildReportArray($product, $zip, $checks, $scoredata, $synthesis, $ailabel);
+		$detail = self::encodeReport($report);
+		if ($detail === false) {
+			$this->error = 'Failed to encode the report of the analysis in JSON';
+			return -1;
+		}
 
 		if ($this->saveResult($product, $scoredata['score'], $detail) < 0) {
 			return -1;
@@ -406,17 +415,20 @@ class MarketplaceAiAnalysis
 	 *
 	 * @param	Product		$product	Module (service) loaded with fetch()
 	 * @param	float|null	$score		Score to store, or null to keep the current score (analysis not done)
-	 * @param	string		$detail		Text to store into the detail of the analysis
+	 * @param	string		$detail		JSON of the report to store into the detail of the analysis (see encodeReport())
 	 * @return	int						>0 if OK, <0 if KO
 	 */
 	public function saveResult($product, $score, $detail)
 	{
 		global $user;
 
-		// The detail contains excerpts of the module (provided by the seller) or answers of the AI service. A text extrafield
-		// that looks like HTML is output without escaping, so the tag chars are replaced by look-alike chars to never store HTML.
-		$detail = strtr($detail, array('<' => "\u{2039}", '>' => "\u{203A}"));
-		$product->array_options['options_marketplace_ai_analysis_detail'] = dol_trunc($detail, self::MAX_DETAIL_SIZE, 'right', 'UTF-8', 1);
+		// The detail is a JSON string built by encodeReport() (JSON_HEX_TAG|JSON_HEX_AMP: the stored string contains no
+		// real tag char and json_decode() restores the values intact). It is stored as-is: encodeReport() already
+		// shrank it to fit the size limit (see MAX_DETAIL_SIZE).
+		if (strlen($detail) > self::MAX_DETAIL_SIZE) {
+			dol_syslog(__METHOD__.' Detail JSON of product id='.$product->id.' is too long ('.strlen($detail).' bytes)', LOG_WARNING);
+		}
+		$product->array_options['options_marketplace_ai_analysis_detail'] = $detail;
 		$result = $product->updateExtraField('marketplace_ai_analysis_detail', null, $user);
 		if ($result >= 0 && !is_null($score)) {
 			$product->array_options['options_marketplace_ai_control_score'] = (float) $score;
@@ -429,6 +441,34 @@ class MarketplaceAiAnalysis
 			return -1;
 		}
 		return 1;
+	}
+
+	/**
+	 * Store an error message as the detail of the analysis (JSON record with status 'error' and an 'error' key).
+	 * Used when the analysis cannot be done (no zip file) or has failed.
+	 *
+	 * @param	Product	$product	Module (service) loaded with fetch()
+	 * @param	string	$message	Error message to store
+	 * @return	int					>0 if OK, <0 if KO (see saveResult())
+	 */
+	public function saveErrorResult($product, $message)
+	{
+		$report = array(
+			'module' => array(
+				'id' => (int) $product->id,
+				'ref' => (string) $product->ref,
+				'version' => (string) marketplaceExtra($product, 'version'),
+			),
+			'date' => gmdate('Y-m-d\TH:i:s\Z', dol_now()),
+			'status' => 'error',
+			'error' => (string) $message,
+		);
+		$json = self::encodeReport($report);
+		if ($json === false) {
+			$this->error = 'Failed to encode the error report in JSON';
+			return -1;
+		}
+		return $this->saveResult($product, null, $json);
 	}
 
 	/**
@@ -481,7 +521,7 @@ class MarketplaceAiAnalysis
 	 */
 	private function buildPrompt($product, $zip, $images, $tmpdir, $rules)
 	{
-		$maxlinks = getDolGlobalString('MARKETPLACE_MAX_EXTERNAL_LINKS_IN_DESCRIPTION', '10');
+		$maxlinks = getDolGlobalString('MARKETPLACE_MAX_EXTERNAL_LINKS_IN_DESCRIPTION', '8');
 
 		$prompt = "You are a reviewer of DoliStore, the marketplace of the external modules of the ERP CRM Dolibarr.\n";
 		$prompt .= "Check the module described into the sections MODULE PAGE, IMAGES, PACKAGE and FILES against each rule of the section RULES.\n";
@@ -913,68 +953,281 @@ class MarketplaceAiAnalysis
 	}
 
 	/**
-	 * Build the text stored into the extrafield marketplace_ai_analysis_detail.
+	 * Build the structured report of the analysis, mirroring the human-readable report.
+	 * Values are kept raw (not escaped): they are escaped when rendered (see renderReportHtml()), and the JSON is
+	 * encoded with JSON_HEX_TAG|JSON_HEX_AMP so the stored string contains no real tag char (see encodeReport()).
 	 *
-	 * @param	Product								$product	Module (service)
-	 * @param	array<string,mixed>					$zip		Zip file of the module (entry of dol_dir_list())
-	 * @param	array<string,array<string,string>>	$rules		Rules (see parseRulesFile())
+	 * @param	Product		$product	Module (service)
+	 * @param	array<string,mixed>	$zip		Zip file of the module (entry of dol_dir_list())
 	 * @param	array<string,array<string,mixed>>	$checks		Checks indexed by rule ID (see normalizeChecks())
 	 * @param	array{score:float,blocking:string[],warning:string[],manual:string[],points:array<string,int>}	$scoredata	Result of computeScore()
-	 * @param	string								$synthesis	Synthesis written by the AI
-	 * @param	string								$ailabel	Label of the AI service and model
-	 * @return	string											Text of the detail of the analysis
+	 * @param	string		$synthesis	Synthesis written by the AI
+	 * @param	string		$ailabel	Label of the AI service and model
+	 * @return	array<string,mixed>		Report array (structure rendered by renderReportHtml())
 	 */
-	private function buildDetailText($product, $zip, $rules, $checks, $scoredata, $synthesis, $ailabel)
+	private static function buildReportArray($product, $zip, $checks, $scoredata, $synthesis, $ailabel)
 	{
-		global $langs;
-
-		$text = $langs->transnoentitiesnoconv('AIAnalysisDoneOn', dol_print_date(dol_now(), 'dayhour', 'gmt').' UTC', $ailabel, $zip['name'], marketplaceExtra($product, 'version'))."\n";
-		$text .= $langs->transnoentitiesnoconv('AIAnalysisScore', price(price2num($scoredata['score'], 2), 0, $langs, 0, 0, -2), count($scoredata['blocking']), count($scoredata['warning']), count($scoredata['manual']))."\n";
-
-		if ($synthesis !== '') {
-			$text .= "\n".$langs->transnoentitiesnoconv('AIAnalysisSynthesis').":\n".dol_trunc(trim($synthesis), 3000, 'right', 'UTF-8', 1)."\n";
+		// Summary: number of checks per level. publishable = no check with level error (rule of the doc dolistore_rules.md)
+		$summary = array('ok' => 0, 'warning' => 0, 'error' => 0, 'manual' => 0, 'na' => 0);
+		$publishable = true;
+		$reportchecks = array();
+		foreach ($checks as $id => $check) {
+			$level = isset($check['level']) ? (string) $check['level'] : 'manual';
+			if (isset($summary[$level])) {
+				$summary[$level]++;
+			}
+			if ($level === 'error') {
+				$publishable = false;
+			}
+			// Evidence: keep the scalar fields, with the same limits as the human-readable report (3 per check, 50 for the rules Other)
+			$evidence = array();
+			$byanomaly = self::hasPenaltyByAnomaly($id);
+			$i = 0;
+			$evidences = (isset($check['evidence']) && is_array($check['evidence'])) ? $check['evidence'] : array();
+			foreach ($evidences as $ev) {
+				if ($i++ >= ($byanomaly ? 50 : 3)) {
+					break;
+				}
+				if (!is_array($ev)) {
+					continue;
+				}
+				$item = array();
+				foreach (array('file', 'line', 'field', 'lang', 'excerpt', 'level', 'penalty') as $k) {
+					if (isset($ev[$k]) && is_scalar($ev[$k])) {
+						$item[$k] = $ev[$k];
+					}
+				}
+				if (isset($item['excerpt'])) {
+					$item['excerpt'] = dol_substr((string) $item['excerpt'], 0, 200);
+				}
+				$evidence[] = $item;
+			}
+			$reportchecks[] = array(
+				'id' => (string) $id,
+				'label' => isset($check['label']) ? (string) $check['label'] : '',
+				'level' => $level,
+				'points' => isset($scoredata['points'][$id]) ? (int) $scoredata['points'][$id] : 0,
+				'detail' => isset($check['detail']) ? (string) $check['detail'] : '',
+				'reason' => isset($check['reason']) ? (string) $check['reason'] : '',
+				'evidence' => $evidence,
+			);
 		}
-
-		$sections = array(
-			'blocking' => 'AIAnalysisBlockingFailures',
-			'warning' => 'AIAnalysisWarnings',
-			'manual' => 'AIAnalysisNotConcluded',
+		$status = 'ok';
+		if ($summary['error'] > 0) {
+			$status = 'error';
+		} elseif ($summary['warning'] > 0 || $summary['manual'] > 0) {
+			$status = 'warning';
+		}
+		return array(
+			'module' => array(
+				'id' => (int) $product->id,
+				'ref' => (string) $product->ref,
+				'version' => (string) marketplaceExtra($product, 'version'),
+			),
+			'date' => gmdate('Y-m-d\TH:i:s\Z', dol_now()),
+			'status' => $status,
+			'ai' => (string) $ailabel,
+			'zip' => array(
+				'name' => isset($zip['name']) ? (string) $zip['name'] : '',
+				'size' => isset($zip['size']) ? (int) $zip['size'] : 0,
+			),
+			'score' => (float) $scoredata['score'],
+			'publishable' => $publishable,
+			'summary' => $summary,
+			'synthesis' => dol_substr(trim((string) $synthesis), 0, 3000),
+			'blocking' => array_values($scoredata['blocking']),
+			'warning' => array_values($scoredata['warning']),
+			'manual' => array_values($scoredata['manual']),
+			'checks' => $reportchecks,
 		);
-		foreach ($sections as $key => $title) {
-			if (empty($scoredata[$key])) {
-				continue;
-			}
-			$text .= "\n".$langs->transnoentitiesnoconv($title).":\n";
-			foreach ($scoredata[$key] as $id) {
-				$text .= $this->formatCheck($checks[$id], isset($scoredata['points'][$id]) ? $scoredata['points'][$id] : 0)."\n";
-			}
-		}
-
-		return $text;
 	}
 
 	/**
-	 * Format a check on one line (with its evidences) for the text of the detail of the analysis.
+	 * Encode a report array into a JSON string safe to store into the extrafield marketplace_ai_analysis_detail.
+	 * JSON_HEX_TAG and JSON_HEX_AMP encode the <, > and & chars into \u00XX sequences, so the stored string contains
+	 * no real tag char and can never be output as raw HTML by a generic extrafield output (json_decode() restores the
+	 * values intact). If the JSON is too long for the size limit (see MAX_DETAIL_SIZE), the synthesis is shortened first,
+	 * then the evidence items are removed one by one, then the detail and reason fields are shortened, keeping a valid JSON.
+	 *
+	 * @param	array<string,mixed>	$report	Report array (see buildReportArray())
+	 * @return	string|false			JSON string, or false on encoding error
+	 */
+	private static function encodeReport($report)
+	{
+		$flags = JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_PRESERVE_ZERO_FRACTION;
+		if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+			$flags |= JSON_INVALID_UTF8_SUBSTITUTE; // PHP 7.2+
+		}
+		$json = json_encode($report, $flags);
+		// Shrink the long fields until the JSON fits the size limit, keeping it valid
+		$guard = 0;
+		while (is_string($json) && strlen($json) > self::MAX_DETAIL_SIZE && $guard++ < 1000) {
+			if (!empty($report['synthesis'])) {
+				// 1. Shorten the synthesis first
+				$report['synthesis'] = dol_substr($report['synthesis'], 0, (int) (dol_strlen($report['synthesis']) / 2));
+			} else {
+				$shrunk = false;
+				if (isset($report['checks']) && is_array($report['checks'])) {
+					// 2. Then remove the evidence items one by one
+					for ($i = count($report['checks']) - 1; $i >= 0; $i--) {
+						if (!empty($report['checks'][$i]['evidence'])) {
+							array_pop($report['checks'][$i]['evidence']);
+							$shrunk = true;
+							break;
+						}
+					}
+					if (!$shrunk) {
+						// 3. Finally shorten the detail and reason fields
+						foreach ($report['checks'] as $i => $c) {
+							foreach (array('detail', 'reason') as $k) {
+								if (isset($c[$k]) && is_string($c[$k]) && $c[$k] !== '') {
+									$report['checks'][$i][$k] = dol_substr($c[$k], 0, (int) (dol_strlen($c[$k]) / 2));
+									$shrunk = true;
+								}
+							}
+						}
+					}
+				}
+				if (!$shrunk) {
+					break; // Nothing left to shrink
+				}
+			}
+			$json = json_encode($report, $flags);
+		}
+		if (is_string($json) && strlen($json) > self::MAX_DETAIL_SIZE) {
+			dol_syslog(__METHOD__.' Report JSON still too long ('.strlen($json).' bytes) for module id='.(isset($report['module']['id']) ? (int) $report['module']['id'] : 0), LOG_WARNING);
+		}
+		return $json;
+	}
+
+	/**
+	 * Render the HTML report from a report array (decoded JSON of the extrafield marketplace_ai_analysis_detail).
+	 * Titles are shown in bold, with failed rule labels colored and explanations in gray. Rule codes are shown in bold.
+	 * All dynamic values are escaped with escapeReportValue().
+	 * Output the result with dolPrintHTML() for an additional sanitizing.
+	 *
+	 * @param	mixed	$report	Report array (see buildReportArray()), or a record with an 'error' key (failed analysis)
+	 * @return	string			HTML of the report, '' if the array is not a report
+	 */
+	public static function renderReportHtml($report)
+	{
+		global $langs;
+
+		if (!is_array($report)) {
+			return '';
+		}
+		// Record of a failed analysis (no zip, AI error...): show the error message only
+		if (isset($report['error']) && empty($report['checks'])) {
+			return dol_nl2br(self::escapeReportValue($report['error']), 1);
+		}
+		if (empty($report['checks']) || !is_array($report['checks'])) {
+			return '';
+		}
+		$titlestyle = 'style="color:#0000CC;font-weight:bold;"';
+		$module = (isset($report['module']) && is_array($report['module'])) ? $report['module'] : array();
+		$zip = (isset($report['zip']) && is_array($report['zip'])) ? $report['zip'] : array();
+		$date = '';
+		if (!empty($report['date']) && is_scalar($report['date'])) {
+			if (!function_exists('dol_stringtotime') && defined('DOL_DOCUMENT_ROOT')) {
+				require_once DOL_DOCUMENT_ROOT.'/core/lib/date.lib.php';
+			}
+			$ts = function_exists('dol_stringtotime') ? dol_stringtotime((string) $report['date'], 1) : 0;
+			$date = $ts ? dol_print_date($ts, 'dayhour', 'gmt').' UTC' : (string) $report['date'];
+		}
+		// Index the checks by rule ID, with default values for the missing keys
+		$checks = array();
+		foreach ($report['checks'] as $c) {
+			if (is_array($c) && isset($c['id']) && is_scalar($c['id'])) {
+				$checks[(string) $c['id']] = array_merge(array('id' => '', 'label' => '', 'level' => 'manual', 'detail' => '', 'reason' => '', 'evidence' => array()), $c);
+			}
+		}
+		$html = '<span '.$titlestyle.'>'.self::escapeReportValue($langs->transnoentitiesnoconv('AIAnalysisDoneOn', $date, isset($report['ai']) ? (string) $report['ai'] : '', isset($zip['name']) ? (string) $zip['name'] : '', isset($module['version']) ? (string) $module['version'] : '')).'</span><br>'."\n";
+		$score = (isset($report['score']) && is_numeric($report['score'])) ? (float) $report['score'] : 0;
+		$nblocking = (isset($report['blocking']) && is_array($report['blocking'])) ? count($report['blocking']) : 0;
+		$nwarning = (isset($report['warning']) && is_array($report['warning'])) ? count($report['warning']) : 0;
+		$nmanual = (isset($report['manual']) && is_array($report['manual'])) ? count($report['manual']) : 0;
+		$scoretitle = $langs->transnoentitiesnoconv('AIAnalysisScore', price(price2num($score, 2), 0, $langs, 0, 0, -2), $nblocking, $nwarning, $nmanual);
+		$scoreparts = explode(' (', $scoretitle, 2);
+		$html .= '<br>'."\n".'<span '.$titlestyle.'>'.self::escapeReportValue($scoreparts[0]).'</span>';
+		if (isset($scoreparts[1])) {
+			$html .= ' ('.self::escapeReportValue($scoreparts[1]);
+		}
+		$html .= '<br>'."\n";
+		if (!empty($report['synthesis']) && is_scalar($report['synthesis'])) {
+			$html .= '<br>'."\n".'<span '.$titlestyle.'>'.self::escapeReportValue($langs->transnoentitiesnoconv('AIAnalysisSynthesis')).':</span><br>'."\n";
+			$html .= dol_nl2br(self::escapeReportValue($report['synthesis']), 1).'<br>'."\n";
+		}
+		$sections = array(
+			'blocking' => array('title' => 'AIAnalysisBlockingFailures', 'color' => '#FF0000'),
+			'warning' => array('title' => 'AIAnalysisWarnings', 'color' => '#FF8C00'),
+			'manual' => array('title' => 'AIAnalysisNotConcluded', 'color' => '#0000CC'),
+		);
+		foreach ($sections as $key => $section) {
+			if (empty($report[$key]) || !is_array($report[$key])) {
+				continue;
+			}
+			$title = $langs->transnoentitiesnoconv($section['title']);
+			$titlehtml = '<span '.$titlestyle.'>'.self::escapeReportValue($title).':</span>';
+			if ($section['color'] !== '') {
+				// Color only the label, and keep the explanation between parentheses in gray
+				$titleparts = explode(' (', $title, 2);
+				$titlehtml = '<span style="color:'.$section['color'].';font-weight:bold;">'.self::escapeReportValue($titleparts[0]).'</span>';
+				if (isset($titleparts[1])) {
+					$titlehtml .= '<span style="color:#999999;"> ('.self::escapeReportValue($titleparts[1]).':</span>';
+				} else {
+					$titlehtml .= ':';
+				}
+			}
+			$html .= '<br>'."\n".$titlehtml.'<br>'."\n";
+			foreach ($report[$key] as $id) {
+				if (!is_scalar($id) || !isset($checks[(string) $id])) {
+					continue;
+				}
+				$check = $checks[(string) $id];
+				$points = (isset($check['points']) && is_numeric($check['points'])) ? (int) $check['points'] : 0;
+				$html .= self::formatCheck($check, $points).'<br>'."\n";
+			}
+		}
+		return $html;
+	}
+
+	/**
+	 * Escape a dynamic value to include it into the HTML report of the analysis.
+	 * Tags are escaped (shown as text) and newlines are preserved, so the value can be converted with dol_nl2br() if needed.
+	 *
+	 * @param	mixed	$value	Value to escape (answer of the AI, excerpt of the module, file name, ...)
+	 * @return	string			Escaped value
+	 */
+	private static function escapeReportValue($value)
+	{
+		// keepb=1 to escape the b tags instead of removing them, keepn=1 to preserve newlines (the default params are for HTML attributes)
+		return dol_escape_htmltag((string) $value, 1, 1);
+	}
+
+	/**
+	 * Format a check on one line (with its evidences) for the HTML report of the analysis.
 	 *
 	 * @param	array<string,mixed>		$check		Check (see normalizeChecks())
 	 * @param	int						$points		Points removed from the score by this rule (0 = none)
-	 * @return	string								Formatted check
+	 * @return	string								HTML formatted check
 	 */
-	private function formatCheck($check, $points = 0)
+	private static function formatCheck($check, $points = 0)
 	{
 		global $langs;
 
 		// For a rule with points by anomaly, all the anomalies are shown with their points, so the total can be checked
 		$byanomaly = self::hasPenaltyByAnomaly($check['id']);
-		$s = '- '.$check['id'].' '.$check['label'];
+		// The rule code (a letter followed by digits, eg C12, W03 or F99) is shown in bold. All dynamic values are escaped.
+		$rulecode = (string) $check['id'];
+		$s = '- '.(preg_match('/^[A-Za-z][0-9]+$/', $rulecode) ? '<b>'.self::escapeReportValue($rulecode).'</b>' : self::escapeReportValue($rulecode)).' '.self::escapeReportValue($check['label']);
 		if ($points > 0) {
-			$s .= ' ['.$langs->transnoentitiesnoconv('AIAnalysisPointsRemoved', $points).']';
+			$s .= ' <span style="color:#999999;">['.self::escapeReportValue($langs->transnoentitiesnoconv('AIAnalysisPointsRemoved', $points)).']</span>';
 		}
 		if ($check['detail'] !== '') {
-			$s .= ' ('.$check['detail'].')';
+			$s .= ' ('.self::escapeReportValue($check['detail']).')';
 		}
 		if ($check['reason'] !== '') {
-			$s .= ': '.$check['reason'];
+			$s .= ': '.self::escapeReportValue($check['reason']);
 		}
 		$i = 0;
 		foreach ($check['evidence'] as $ev) {
@@ -987,11 +1240,11 @@ class MarketplaceAiAnalysis
 			} elseif (!empty($ev['field']) && is_scalar($ev['field'])) {
 				$where = (string) $ev['field'].((!empty($ev['lang']) && is_scalar($ev['lang'])) ? ' ('.$ev['lang'].')' : '');
 			}
-			$excerpt = (!empty($ev['excerpt']) && is_scalar($ev['excerpt'])) ? dol_trunc((string) $ev['excerpt'], 200) : '';
-			$s .= "\n    ".$where.($where !== '' && $excerpt !== '' ? ': ' : '').$excerpt;
+			$excerpt = (!empty($ev['excerpt']) && is_scalar($ev['excerpt'])) ? dol_substr((string) $ev['excerpt'], 0, 200) : '';
+			$s .= '<br>'."\n".'&nbsp;&nbsp;&nbsp;&nbsp;'.self::escapeReportValue($where).($where !== '' && $excerpt !== '' ? ': ' : '').dol_nl2br(self::escapeReportValue($excerpt), 1);
 			$evpoints = ($byanomaly ? self::getAnomalyPenalty($ev, $check['level']) : 0);
 			if ($evpoints > 0) {
-				$s .= ' ['.$langs->transnoentitiesnoconv('AIAnalysisPointsRemoved', $evpoints).']';
+				$s .= ' <span style="color:#999999;">['.self::escapeReportValue($langs->transnoentitiesnoconv('AIAnalysisPointsRemoved', $evpoints)).']</span>';
 			}
 		}
 		return $s;
