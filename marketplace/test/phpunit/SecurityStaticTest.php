@@ -412,6 +412,32 @@ class SecurityStaticTest extends TestCase
 	}
 
 	/**
+	 * F14 - The login of the website must be protected against brute force.
+	 *
+	 * @return void
+	 */
+	public function testF14LoginBruteForceProtection()
+	{
+		$lib = self::stripComments(self::page('_library_page_lib'));
+		$this->assertHas('/function\s+marketplaceLoginThrottle\s*\(/', $lib, 'F14: no brute force protection helper into _library_page_lib');
+		$code = self::stripComments(self::page('login'));
+		$this->assertHas('/marketplaceLoginThrottle\(\$customer_email,\s*0\)/', $code, 'F14: the login does not check the number of failed logins');
+		$this->assertHas('/marketplaceLoginThrottle\(\$customer_email,\s*1\)/', $code, 'F14: the failed logins are not recorded');
+	}
+
+	/**
+	 * F18 - Ids used into SQL requests of the website library must be cast.
+	 *
+	 * @return void
+	 */
+	public function testF18SqlIdsAreCast()
+	{
+		$lib = self::stripComments(self::page('_library_page_lib'));
+		$this->assertHasNot('/c\.fk_soc = " \. \$(fk_soc|customer_id) \./', $lib, 'F18: fk_soc is not cast into the SQL of ws_refreshCart()/ws_refreshOrder()');
+		$this->assertHasNot('/WHERE rowid = " \. \$id;/', $lib, 'F18: id is not cast into the SQL of addProduct()');
+	}
+
+	/**
 	 * F15 - The CSV export of sales must neutralize spreadsheet formulas.
 	 *
 	 * @return void

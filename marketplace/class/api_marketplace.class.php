@@ -60,6 +60,23 @@ class Marketplace extends DolibarrApi
     }
 
     /**
+     * Check the API key given into the header DOLAPIKEY (or into the parameter apikey)
+     *
+     * @return	void
+     * @throws	RestException	401 Invalid API key
+     */
+    private function checkApiKey()
+    {
+        $headers = getallheaders();
+        $apiKey = isset($headers['DOLAPIKEY']) ? $headers['DOLAPIKEY'] : (isset($_GET['apikey']) ? $_GET['apikey'] : null);
+        // When no key is defined into the setup, all calls are refused (else an empty apikey= would be accepted).
+        // hash_equals() compares in constant time.
+        if (empty($this->fixedKey) || !is_string($apiKey) || !hash_equals($this->fixedKey, $apiKey)) {
+            throw new RestException(401, 'Invalid API key');
+        }
+    }
+
+    /**
      * List products
      *
      * Get a list of products (limited to $limit) and the total number in database.
@@ -81,15 +98,16 @@ class Marketplace extends DolibarrApi
     public function list($categorieid = 0, $sortfield = "datec", $sortorder = 'DESC', $limit = 11, $page = 1, $search = '', $lang = 'en_US')
     {
 
-        $headers = getallheaders();
-        $apiKey = isset($headers['DOLAPIKEY']) ? $headers['DOLAPIKEY'] : (isset($_GET['apikey']) ? $_GET['apikey'] : null);
-        if ($apiKey !== $this->fixedKey) {
-            throw new RestException(401, 'Invalid API key');
-        }
+        $this->checkApiKey();
 
         if ($limit > 21) {
             throw new RestException(403, 'Too high value for limit');
         }
+        if ($limit < 1) {
+            throw new RestException(403, 'Too low value for limit');
+        }
+        $limit = (int) $limit;
+        $page = ((int) $page < 1 ? 1 : (int) $page);
 
         // Length of $search must be at least 2 characters
         if (!empty($search) && strlen(str_replace(' ', '', $search)) < 2) {
@@ -149,6 +167,7 @@ class Marketplace extends DolibarrApi
 
                 $request .= " AND ";
                 $valueescaped = $this->db->escape($this->db->escapeforlike($value));
+                $valueregexescaped = $this->db->escape(preg_quote($value));     // For REGEXP, the special chars of regex must be escaped
 
                 // Build the search conditions for labels, notes, and vendor names
                 $request .= "(ol.label LIKE '%" . $valueescaped . "%' OR
@@ -158,7 +177,7 @@ class Marketplace extends DolibarrApi
                             ol.note LIKE '%>" . $valueescaped . " %' OR
                             ol.note LIKE '% " . $valueescaped . "<%' OR
                             o.ref LIKE '%" . $valueescaped . "%' OR
-                            pe.marketplace_module_keywords REGEXP '(^|, )" . $valueescaped . "(,|$)' OR
+                            pe.marketplace_module_keywords REGEXP '(^|, )" . $valueregexescaped . "(,|$)' OR
                             s.nom LIKE '%" . $valueescaped . "%' OR
                             s.name_alias LIKE '%" . $valueescaped . "%')";
 
@@ -306,11 +325,7 @@ class Marketplace extends DolibarrApi
      */
     public function listCategories($lang = 'en_US') {
 
-        $headers = getallheaders();
-        $apiKey = $headers['DOLAPIKEY'] ?? $_GET['apikey'] ?? null;
-        if ($apiKey !== $this->fixedKey) {
-            throw new RestException(401, 'Invalid API key');
-        }
+        $this->checkApiKey();
 
         /*if ($limit > 21) {
             throw new RestException(403, 'Too high value for limit');

@@ -7,8 +7,15 @@
 GET {{base_url}}/login-register.php
 HTTP 200
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: {{customer_email}}
@@ -18,6 +25,7 @@ HTTP 302
 # ---- Creation: redirect to the list of the vendor's modules
 POST {{base_url}}/edit-module-product.php
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl test module
 short_description_en: Fake module created by the Hurl tests
@@ -63,6 +71,7 @@ body contains "hurl@example.com"
 # ---- Edit: new name, no new file (files are only required at creation)
 POST {{base_url}}/edit-module-product.php?id={{moduleid}}
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl test module edited
 short_description_en: Fake module edited by the Hurl tests

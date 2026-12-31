@@ -2,9 +2,16 @@
 # The success case is NOT tested: it creates a thirdparty and sends a welcome email
 # (and may require a reCAPTCHA). Both cases below are refused before any creation.
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 # Invalid email
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: register
 back:
 firstname: Test
@@ -23,6 +30,7 @@ body contains "Email address is not valid"
 # Email already registered
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: register
 back:
 firstname: Test

@@ -48,9 +48,16 @@ HTTP 302
 [Asserts]
 header "Location" contains "login-register.php"
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 # A visitor cannot submit the vendor form either (nothing is created)
 POST {{base_url}}/edit-module-product.php
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl anonymous module
 HTTP 302

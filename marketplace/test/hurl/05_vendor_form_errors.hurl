@@ -5,8 +5,15 @@
 GET {{base_url}}/login-register.php
 HTTP 200
 
+# Get the anti-CSRF token of the session (field csrf_token of the forms)
+GET {{base_url}}/login-register.php
+HTTP 200
+[Captures]
+csrf_token: xpath "string((//input[@name='csrf_token'])[1]/@value)"
+
 POST {{base_url}}/login-register.php
 [FormParams]
+csrf_token: {{csrf_token}}
 action: login
 back:
 email: {{customer_email}}
@@ -28,6 +35,7 @@ body contains "version_min"
 # ---- Everything missing: English fields, category, zip file, cover image
 POST {{base_url}}/edit-module-product.php
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 HTTP 200
 [Asserts]
@@ -40,6 +48,7 @@ body contains "<b>Cover image</b> is required."
 # ---- English texts given but the short description is too long (max 400 characters)
 POST {{base_url}}/edit-module-product.php
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl test module
 short_description_en: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -52,6 +61,7 @@ body contains "400"
 # ---- Zip with a wrong file name and a cover that is not an image: both refused, nothing is created
 POST {{base_url}}/edit-module-product.php
 [MultipartFormData]
+csrf_token: {{csrf_token}}
 action: new-module
 name_en: Hurl test module
 short_description_en: Refused module
