@@ -23,6 +23,11 @@
 
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php'; // For versioncompare() used by marketplaceValidationChecks()
 
+// Max length of the reason of refusal / unpublication. Must match the size of the extrafield marketplace_reason_disabled (see modMarketplace.class.php)
+if (!defined('MARKETPLACE_REASON_MAXLENGTH')) {
+	define('MARKETPLACE_REASON_MAXLENGTH', 50000);
+}
+
 /**
  * Prepare admin pages header
  *
@@ -131,6 +136,7 @@ function marketplaceValidationKeys()
 {
 	return array(
 		'version' => 'marketplace_module_version',
+		'moduleid' => 'marketplace_module_id',
 		'dolmin' => 'marketplace_min_version',
 		'dolmax' => 'marketplace_max_version',
 		'phpmin' => 'marketplace_php_min_version',
@@ -143,11 +149,14 @@ function marketplaceValidationKeys()
 		'disclaimer' => 'marketplace_disclaimer_message',
 		'submitted' => 'marketplace_submitted',
 		'reason' => 'marketplace_reason_disabled',
+		'duplicateofcore' => 'marketplace_duplicate_of_core',
 		'duplicateof' => 'marketplace_duplicate_of',
 		'forkof' => 'marketplace_fork_of',
 		'law' => 'marketplace_law_violation',
 		'stopearning' => 'marketplace_date_stop_earning',
 		'coresource' => 'marketplace_allow_source_in_core',
+		'aiscore' => 'marketplace_ai_control_score',
+		'aidetail' => 'marketplace_ai_analysis_detail',
 	);
 }
 
@@ -165,6 +174,47 @@ function marketplaceCol($alias)
 }
 
 /**
+ * Get the SQL condition that is true when a module with a deactivation reason was submitted again for approval after
+ * its last refusal or unpublication (event MKT_REFUSE or MKT_UNPUBLISH). For queries using the aliases "p" and "ef".
+ * The reason is kept to help the validation of the new request. Never NULL, so it can be negated.
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlResubmitted()
+{
+	$efSub = marketplaceCol('submitted');
+	$sqlLastRefusal = "SELECT MAX(a.datep) FROM ".MAIN_DB_PREFIX."actioncomm as a";
+	$sqlLastRefusal .= " WHERE a.fk_element = p.rowid AND a.elementtype = 'product' AND a.code IN ('MKT_REFUSE', 'MKT_UNPUBLISH')";
+	// With no refusal event (refusal made before the events were recorded), the module stays refused
+	return "(".$efSub." IS NOT NULL AND ".$efSub." > COALESCE((".$sqlLastRefusal."), ".$efSub."))";
+}
+
+/**
+ * Get the SQL condition of the modules pending validation: not on sale, with a request date, and with no deactivation
+ * reason or submitted again after their last refusal. For queries using the aliases "p" (product) and "ef" (extrafields).
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlPending()
+{
+	$efSub = marketplaceCol('submitted');
+	$efReason = marketplaceCol('reason');
+	return "(p.tosell = 0 AND ".$efSub." IS NOT NULL AND (".$efReason." IS NULL OR ".$efReason." = '' OR ".marketplaceSqlResubmitted()."))";
+}
+
+/**
+ * Get the SQL condition of the modules refused or unpublished: not on sale, with a deactivation reason, and not
+ * submitted again since. For queries using the aliases "p" (product) and "ef" (extrafields).
+ *
+ * @return string	SQL condition
+ */
+function marketplaceSqlRefused()
+{
+	$efReason = marketplaceCol('reason');
+	return "(p.tosell = 0 AND ".$efReason." IS NOT NULL AND ".$efReason." <> '' AND NOT ".marketplaceSqlResubmitted().")";
+}
+
+/**
  * Get the value of a marketplace extrafield from a loaded product.
  * The product must have been loaded with fetch() (which loads the extrafields).
  *
@@ -177,6 +227,81 @@ function marketplaceExtra($product, $alias)
 	$keys = marketplaceValidationKeys();
 	$k = 'options_'.$keys[$alias];
 	return isset($product->array_options[$k]) ? $product->array_options[$k] : '';
+}
+
+/**
+ * Tell if a package file name is the package of a theme (theme_mytheme-VERSION.zip, with VERSION = x, x.y or x.y.z).
+ * See rule C02 of doc/dolistore_rules.md.
+ *
+ * @param  string $filename File name of the package
+ * @return bool             True if the file name is a theme package
+ */
+function marketplaceIsThemePackage($filename)
+{
+	if (!is_scalar($filename)) {
+		return false;
+	}
+
+	return (bool) preg_match('/^theme_[a-z0-9_]+-[0-9]+(\.[0-9]+){0,2}\.zip$/i', (string) $filename);
+}
+
+/**
+ * Read the Dolibarr module ID from the descriptor of a zip package.
+ * The PHP files of the package are read as text, never executed.
+ *
+ * @param  string $zipfile Full path of the zip file
+ * @return int|string      Module ID, or an empty string if it cannot be read
+ */
+function marketplaceGetModuleIdFromZip($zipfile)
+{
+	if (!class_exists('ZipArchive')) {
+		return '';
+	}
+
+	$zip = new ZipArchive();
+	if ($zip->open($zipfile) !== true) {
+		return '';
+	}
+
+	$moduleId = '';
+	for ($i = 0; $i < $zip->numFiles; $i++) {
+		$filename = (string) $zip->getNameIndex($i);
+		if (!preg_match('/(^|\/)core\/modules\/mod[^\/]*\.class\.php$/i', $filename)) {
+			continue;
+		}
+		$content = $zip->getFromIndex($i);
+		if ($content === false) {
+			continue;
+		}
+		$matches = array();
+		if (preg_match('/^\s*\$this\s*->\s*numero\s*=\s*([0-9]+)\s*;/m', $content, $matches)) {
+			$moduleId = (int) $matches[1];
+			break;
+		}
+	}
+	$zip->close();
+
+	return $moduleId;
+}
+
+/**
+ * Check that a module ID is an integer in the range reserved for external modules.
+ *
+ * @param  mixed $moduleId Module ID to check
+ * @return bool            True if the ID is between 100000 and 499999
+ */
+function marketplaceModuleIdIsValid($moduleId)
+{
+	if (!is_scalar($moduleId)) {
+		return false;
+	}
+	$moduleId = (string) $moduleId;
+	if (!preg_match('/^[0-9]+$/', $moduleId)) {
+		return false;
+	}
+	$moduleId = (int) $moduleId;
+
+	return $moduleId >= 100000 && $moduleId <= 499999;
 }
 
 /**
@@ -338,6 +463,56 @@ function marketplaceGetFiles($product)
 }
 
 /**
+ * Get the name of the image used as cover of a module on the website.
+ * Same rule as getCoverPhoto() of the website: among the public files of the module whose name contains
+ * "image_cover", the one with the lowest position.
+ *
+ * @param  Product $product Product (service) object
+ * @return string           File name of the cover image, '' if there is no cover image
+ */
+function marketplaceGetCoverFileName($product)
+{
+	require_once DOL_DOCUMENT_ROOT.'/core/lib/website.lib.php';
+
+	$cover = '';
+	$minPosition = 0;
+	foreach (getPublicFilesOfObject($product) as $file) {
+		if (strpos($file['filename'], 'image_cover') === false) {
+			continue;
+		}
+		$position = is_numeric($file['position']) ? (int) $file['position'] : PHP_INT_MAX;
+		if ($cover === '' || $position < $minPosition) {
+			$cover = $file['filename'];
+			$minPosition = $position;
+		}
+	}
+	return $cover;
+}
+
+/**
+ * Count external images in an HTML description.
+ * External images have an HTTP, HTTPS or protocol-relative URL. Relative local images and embedded data URI are not counted.
+ *
+ * @param  string $html HTML description
+ * @return int          Number of external images
+ */
+function marketplaceCountExternalImages($html)
+{
+	$count = 0;
+	$imgmatches = array();
+	preg_match_all('/<img\b[^>]*>/i', (string) $html, $imgmatches);
+	foreach ($imgmatches[0] as $imgtag) {
+		$srcmatches = array();
+		if (preg_match('/\ssrc\s*=\s*["\']?([^"\'\s>]+)/i', $imgtag, $srcmatches)) {
+			if (preg_match('#^(https?:)?//#i', trim($srcmatches[1]))) {
+				$count++;
+			}
+		}
+	}
+	return $count;
+}
+
+/**
  * Run all the validation checks of a module (service).
  *
  * Levels:
@@ -351,14 +526,15 @@ function marketplaceGetFiles($product)
  * @return array            List of checks, each one is an array with keys:
  *                          'label' (translated), 'level' (ok|warning|error),
  *                          'detail' (short info shown on the right),
- *                          'reason' (English text proposed to the seller when the check fails)
+ *                          'reason' (English text proposed to the seller when the check fails),
+ *                          'detailishtml' (1 if 'detail' contains safe HTML to output without dolPrintHTML, 0 otherwise)
  */
 function marketplaceValidationChecks($db, $product)
 {
 	global $conf, $langs;
 	$checks = array();
-	$add = function ($label, $level, $detail = '', $reason = '') use (&$checks) {
-		$checks[] = array('label' => $label, 'level' => $level, 'detail' => $detail, 'reason' => $reason);
+	$add = function ($label, $level, $detail = '', $reason = '', $detailishtml = 0) use (&$checks) {
+		$checks[] = array('label' => $label, 'level' => $level, 'detail' => $detail, 'reason' => $reason, 'detailishtml' => $detailishtml);
 	};
 
 	$files = marketplaceGetFiles($product);
@@ -383,7 +559,6 @@ function marketplaceValidationChecks($db, $product)
 		$add($langs->trans('CheckTranslation').' '.$code, $has ? 'ok' : 'warning', '', 'Missing translation: '.$code.'.');
 	}
 
-	// Required extrafields
 	// The reason is an English text for the seller, so the field name must be in English too
 	$langsEn = $langs;
 	if ($langs->defaultlang != 'en_US') {
@@ -391,9 +566,50 @@ function marketplaceValidationChecks($db, $product)
 		$langsEn->setDefaultLang('en_US');
 		$langsEn->loadLangs(array('marketplace@marketplace'));
 	}
+
+	// Maximum number of external images into each long description (0 = no limit)
+	$maxexternalimages = getDolGlobalInt('MARKETPLACE_MAX_EXTERNAL_IMAGES_IN_DESCRIPTION', 4);
+	$longdescriptions = array();
+	if (isset($product->multilangs) && is_array($product->multilangs)) {
+		foreach ($product->multilangs as $code => $ml) {
+			$longdescriptions[$code] = isset($ml['other']) ? $ml['other'] : (isset($ml['note']) ? $ml['note'] : '');
+		}
+	}
+	if (isset($product->other)) {
+		$currentlang = $langs->getDefaultLang();
+		if (!isset($longdescriptions[$currentlang])) {
+			$longdescriptions[$currentlang] = $product->other;
+		}
+	}
+	$externalimagesdetail = array();
+	$externalimageserrors = array();
+	foreach ($longdescriptions as $code => $longdescription) {
+		$nbimages = marketplaceCountExternalImages($longdescription);
+		$externalimagesdetail[] = $code.' '.$nbimages.($maxexternalimages > 0 ? '/'.$maxexternalimages : '');
+		if ($maxexternalimages > 0 && $nbimages > $maxexternalimages) {
+			$externalimageserrors[] = $code.' ('.$nbimages.')';
+		}
+	}
+	$externalimagesreason = empty($externalimageserrors) ? '' : $langsEn->transnoentitiesnoconv('CheckExternalImagesReason', $maxexternalimages, implode(', ', $externalimageserrors));
+	$add($langs->trans('CheckExternalImages'), empty($externalimageserrors) ? 'ok' : 'error', implode(', ', $externalimagesdetail), $externalimagesreason);
+
+	// Required extrafields
 	$required = array('version' => 'ModuleVersion', 'dolmin' => 'DolibarrMin', 'support' => 'HowtoContactSupport', 'keywords' => 'ModuleKeywords');
 	foreach ($required as $alias => $lab) {
 		$add($langs->trans('CheckRequired').' '.$langs->trans($lab), marketplaceExtra($product, $alias) !== '' ? 'ok' : 'error', '', 'Required field missing: '.$langsEn->transnoentitiesnoconv($lab).'.');
+	}
+
+	// Module ID read from the package during submission. An unknown ID (not readable from the package) is a warning, not a blocking error.
+	// The check does not apply to a theme package (rule C08 of doc/dolistore_rules.md): a theme contains no module descriptor.
+	$moduleId = marketplaceExtra($product, 'moduleid');
+	$moduleIdValue = is_scalar($moduleId) ? (string) $moduleId : '';
+	$isThemePackage = !empty($files['zips']) && marketplaceIsThemePackage($files['zips'][0]['name']);
+	if (!$isThemePackage) {
+		if ($moduleIdValue === '') {
+			$add($langs->trans('CheckModuleId'), 'warning', $langs->trans('Unknown'));
+		} else {
+			$add($langs->trans('CheckModuleId'), marketplaceModuleIdIsValid($moduleId) ? 'ok' : 'error', dol_escape_htmltag($moduleIdValue), 'The module ID must be between 100000 and 499999.');
+		}
 	}
 
 	// Dolibarr versions: min must not be greater than max (letters like "V" are ignored)
@@ -414,9 +630,16 @@ function marketplaceValidationChecks($db, $product)
 
 	// Price and validity duration (a free module with a price of 0 is allowed)
 	$add($langs->trans('CheckPrice'), (!is_null($product->price) || marketplaceExtra($product, 'compprice') !== '') ? 'ok' : 'warning', price($product->price), 'The price is missing.');
+	// Validity duration (in days) is mandatory and must be a lifetime access (0) or at least the minimum of the setup (0 = no minimum)
 	$duration = marketplaceExtra($product, 'duration');
 	$hasDuration = !is_null($duration) && $duration !== '';
-	$add($langs->trans('CheckValidity'), $hasDuration ? 'ok' : 'error', $hasDuration ? ((int) $duration === 0 ? $langs->trans('lifeTimeAccess') : (string) $duration) : '', 'The validity duration is missing.');
+	$minDuration = getDolGlobalInt('MARKETPLACE_MIN_VALIDITY_DURATION', 365);
+	$durationOk = ($hasDuration && ((int) $duration === 0 || (int) $duration >= $minDuration));
+	$durationDetail = $hasDuration ? ((int) $duration === 0 ? $langs->trans('lifeTimeAccess') : ((int) $duration).' '.$langs->trans('days')) : '';
+	if ($minDuration > 0) {
+		$durationDetail .= ($durationDetail !== '' ? ' ' : '').'('.$langs->trans('ValidityMinimum', $minDuration.' '.$langs->trans('days')).')';
+	}
+	$add($langs->trans('CheckValidity'), $durationOk ? 'ok' : 'error', $durationDetail, $hasDuration ? 'The validity duration must be at least '.$minDuration.' days (or 0 for a lifetime access).' : 'The validity duration is missing.');
 
 	$sellers = marketplaceGetSellers($db, $product->id);
 	$add($langs->trans('CheckSeller'), count($sellers) == 1 ? 'ok' : (count($sellers) > 1 ? 'warning' : 'error'), count($sellers).' vendeur(s)');
@@ -434,32 +657,149 @@ function marketplaceValidationChecks($db, $product)
 	if ($dupid > 0) {
 		$other = new Product($db);
 		if ($other->fetch($dupid) > 0) {
-			$add($langs->trans('CheckDuplicate'), 'warning', $other->getNomUrl(1), 'This module is declared as a copy of another module.');
+			$add($langs->trans('CheckDuplicate'), 'warning', $other->getNomUrl(1), 'This module is declared as a copy of another module.', 1);
 		}
 	}
 	if ($forkid > 0) {
 		$other = new Product($db);
 		if ($other->fetch($forkid) > 0) {
-			$add($langs->trans('CheckFork'), 'warning', $other->getNomUrl(1), 'This module is declared as a fork of another module.');
+			$add($langs->trans('CheckFork'), 'warning', $other->getNomUrl(1), 'This module is declared as a fork of another module.', 1);
 		}
 	}
 	if (marketplaceExtra($product, 'law') !== '') {
 		$add($langs->trans('CheckLaw'), 'error', marketplaceExtra($product, 'law'), 'The module violates the marketplace rules or the law.');
 	}
 
-	// Another marketplace article with exactly the same label (possible duplicate)
+	// Another marketplace article with exactly the same label (possible duplicate).
+	// The detail shows a clickable link to each other module with the same label (10 shown at most),
+	// suffixed with (older) or (newer) depending on the creation date compared to the current module.
+	// Level is 'error' (blocking) when at least one older module has the same label: the current module
+	// is then potentially a copy of an existing one. It is 'warning' (not blocking) when all duplicates
+	// are newer: the current module is the original and the newer ones may be copies of it.
 	$catIds = marketplaceGetCategoryIds($db);
 	if (!empty($catIds)) {
-		$sql = "SELECT COUNT(rowid) as nb FROM ".MAIN_DB_PREFIX."product WHERE rowid <> ".((int) $product->id);
+		$sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."product WHERE rowid <> ".((int) $product->id);
 		$sql .= " AND label = '".$db->escape($product->label)."'";
 		$sql .= " AND rowid IN (SELECT cp.fk_product FROM ".MAIN_DB_PREFIX."categorie_product as cp WHERE cp.fk_categorie IN (".implode(',', array_map('intval', $catIds))."))";
+		$sql .= " ORDER BY rowid";
 		$resql = $db->query($sql);
-		if ($resql && ($obj = $db->fetch_object($resql)) && $obj->nb > 0) {
-			$add($langs->trans('CheckSameLabel'), 'warning', $obj->nb, 'Another module already uses the same name.');
+		if ($resql) {
+			$sameLabelIds = array();
+			while ($obj = $db->fetch_object($resql)) {
+				$sameLabelIds[] = (int) $obj->rowid;
+			}
+			if (count($sameLabelIds) > 0) {
+				require_once DOL_DOCUMENT_ROOT.'/product/class/product.class.php';
+				$sameLabelLinks = array();
+				$hasOlderDuplicate = false;
+				foreach (array_slice($sameLabelIds, 0, 10) as $sameLabelId) {
+					$other = new Product($db);
+					if ($other->fetch($sameLabelId) > 0) {
+						$link = $other->getNomUrl(1);
+						// Suffix with (older) or (newer) when creation dates can be compared.
+						// Note: Product::fetch() loads the creation date into date_creation (not datec).
+						if (!empty($other->date_creation) && !empty($product->date_creation)) {
+							if ($other->date_creation < $product->date_creation) {
+								$link .= ' ('.$langs->trans('Older').')';
+								$hasOlderDuplicate = true;
+							} elseif ($other->date_creation > $product->date_creation) {
+								$link .= ' ('.$langs->trans('Newer').')';
+							}
+						}
+						$sameLabelLinks[] = $link;
+					}
+				}
+				$levelSameLabel = $hasOlderDuplicate ? 'error' : 'warning';
+				$reasonSameLabel = $hasOlderDuplicate ? 'An older module already uses the same name: do not publish if you are a copy or change your name if it is an originale work' : 'Another module already uses the same name.';
+				$add($langs->trans('CheckSameLabel'), $levelSameLabel, implode(', ', $sameLabelLinks).(count($sameLabelIds) > 10 ? ', ...' : ''), $reasonSameLabel, 1);
+			}
 		}
 	}
 
 	return $checks;
+}
+
+/**
+ * Extract issues from a decoded AI analysis report.
+ * Each issue contains a text ready to be added to a refusal reason, with the same level of detail as the
+ * "See detail" popup: rule code, label, detail, reason and evidence (file:line, excerpt).
+ * Duplicate rule IDs and unknown IDs are ignored.
+ *
+ * @param  mixed    $report Decoded AI analysis report
+ * @param  string[] $levels Report sections to extract ('blocking' and/or 'warning')
+ * @return array<int,array{id:string,level:string,label:string,detail:string,reason:string,text:string}> List of issues
+ */
+function marketplaceGetAiAnalysisIssues($report, $levels)
+{
+	$issues = array();
+	if (!is_array($report) || empty($report['checks']) || !is_array($report['checks']) || !is_array($levels)) {
+		return $issues;
+	}
+
+	$checks = array();
+	foreach ($report['checks'] as $check) {
+		if (is_array($check) && isset($check['id']) && is_scalar($check['id'])) {
+			$checks[(string) $check['id']] = $check;
+		}
+	}
+
+	// Rules with a penalty by anomaly (same regex as MarketplaceAiAnalysis::RULES_WITH_PENALTY_BY_ANOMALY_REGEX)
+	$byanomalyregex = '/^[A-Z]99$/';
+
+	$seen = array();
+	foreach ($levels as $level) {
+		if (empty($report[$level]) || !is_array($report[$level])) {
+			continue;
+		}
+		foreach ($report[$level] as $id) {
+			if (!is_scalar($id)) {
+				continue;
+			}
+			$id = (string) $id;
+			if ($id === '' || isset($seen[$id]) || !isset($checks[$id])) {
+				continue;
+			}
+			$seen[$id] = true;
+			$check = $checks[$id];
+			$label = (isset($check['label']) && is_scalar($check['label'])) ? trim((string) $check['label']) : '';
+			$detail = (isset($check['detail']) && is_scalar($check['detail'])) ? trim((string) $check['detail']) : '';
+			$reason = (isset($check['reason']) && is_scalar($check['reason'])) ? trim((string) $check['reason']) : '';
+			$byanomaly = (bool) preg_match($byanomalyregex, $id);
+
+			// Build the complete text, mirroring MarketplaceAiAnalysis::formatCheck() but in plain text (without score points)
+			$text = '- '.$id.($label !== '' ? ' '.$label : '');
+			if ($detail !== '') {
+				$text .= ' ('.$detail.')';
+			}
+			if ($reason !== '') {
+				$text .= ': '.$reason;
+			}
+			// Evidence items (file:line or field, with excerpt), limited like the HTML report (3 per check, 50 for rules Other)
+			$evidences = (isset($check['evidence']) && is_array($check['evidence'])) ? $check['evidence'] : array();
+			$i = 0;
+			foreach ($evidences as $ev) {
+				if ($i++ >= ($byanomaly ? 50 : 3)) {
+					break;
+				}
+				if (!is_array($ev)) {
+					continue;
+				}
+				$where = '';
+				if (!empty($ev['file']) && is_scalar($ev['file'])) {
+					$where = (string) $ev['file'].((!empty($ev['line']) && is_scalar($ev['line'])) ? ':'.(string) $ev['line'] : '');
+				} elseif (!empty($ev['field']) && is_scalar($ev['field'])) {
+					$where = (string) $ev['field'].((!empty($ev['lang']) && is_scalar($ev['lang'])) ? ' ('.(string) $ev['lang'].')' : '');
+				}
+				$excerpt = (!empty($ev['excerpt']) && is_scalar($ev['excerpt'])) ? dol_substr((string) $ev['excerpt'], 0, 200) : '';
+				if ($where === '' && $excerpt === '') {
+					continue;
+				}
+				$text .= "\n    ".$where.($where !== '' && $excerpt !== '' ? ': ' : '').$excerpt;
+			}
+			$issues[] = array('id' => $id, 'level' => $level, 'label' => $label, 'detail' => $detail, 'reason' => $reason, 'text' => $text);
+		}
+	}
+	return $issues;
 }
 
 /**
@@ -491,7 +831,8 @@ function marketplaceGetQuickReasons()
 		'QuickReason_Desc' => 'The description is missing or too short.',
 		'QuickReason_Translations' => 'Translations are incomplete (FR, EN, DE, IT, ES).',
 		'QuickReason_Versions' => 'The Dolibarr/PHP version information is missing or inconsistent.',
-		'QuickReason_Duplicate' => 'This module is a copy of an existing module.',
+		'QuickReason_Duplicate' => 'This module is a duplicate of an existing module.',
+		'QuickReason_Fork' => 'This module is a fork of an existing module.',
 		'QuickReason_Quality' => 'The module does not meet our quality requirements.',
 		'QuickReason_Legal' => 'The module violates the marketplace rules or the law.',
 	);
@@ -502,8 +843,8 @@ function marketplaceGetQuickReasons()
  * Used for the previous/next navigation of the validation card.
  *
  * Lists:
- * - pending : not on sale and no reason set (waiting for validation)
- * - refused : not on sale and a reason is set (refused or unpublished)
+ * - pending : not on sale, with a request date, and no reason set or submitted again after the refusal (waiting for validation)
+ * - refused : not on sale and a reason is set, and not submitted again since (refused or unpublished)
  * - online  : on sale
  *
  * @param  DoliDB $db   Database handler
@@ -513,14 +854,13 @@ function marketplaceGetQuickReasons()
 function marketplaceGetListIds($db, $mode)
 {
 	$efSub = marketplaceCol('submitted');
-	$efReason = marketplaceCol('reason');
 	$catIds = marketplaceGetCategoryIds($db);
 	if (empty($catIds)) {
 		return array();
 	}
 	$conds = array(
-		'pending' => "p.tosell = 0 AND (".$efReason." IS NULL OR ".$efReason." = '') AND ".$efSub." IS NOT NULL",
-		'refused' => "p.tosell = 0 AND ".$efReason." IS NOT NULL AND ".$efReason." <> ''",
+		'pending' => marketplaceSqlPending(),
+		'refused' => marketplaceSqlRefused(),
 		'online' => "p.tosell = 1",
 	);
 	$cond = isset($conds[$mode]) ? $conds[$mode] : $conds['pending'];
@@ -544,12 +884,16 @@ function marketplaceGetListIds($db, $mode)
  * Substitution keys available in subject and body:
  * __SELLER_NAME__, __MODULE_REF__, __MODULE_LABEL__, __REASON__
  *
- * @param  string $type 'refuse' (non-publication) or 'unpublish'
+ * @param  string $type 'validate', 'refuse' or 'unpublish'
  * @return array        Array with keys 'subject' and 'body'
  */
 function marketplaceGetMailTemplate($type)
 {
 	$defaults = array(
+		'validate' => array(
+			'subject' => 'Your module __MODULE_REF__ has been validated and is online',
+			'body' => "Hello __SELLER_NAME__,\n\nYour module \"__MODULE_LABEL__\" (__MODULE_REF__) has been validated and is online on dolistore. However, we want to inform you about errors or warnings our automatic control tool has reported to us, so you can fix them for the next version:\n\n__REASON__\n\nBest regards,\nThe marketplace team",
+		),
 		'refuse' => array(
 			'subject' => 'Your module __MODULE_REF__ was not published',
 			'body' => "Hello __SELLER_NAME__,\n\nThank you for submitting your module \"__MODULE_LABEL__\" (__MODULE_REF__).\nAfter review, we are unable to publish it for the following reason:\n\n__REASON__\n\nYou can fix this and submit it again.\n\nBest regards,\nThe marketplace team",
@@ -567,12 +911,12 @@ function marketplaceGetMailTemplate($type)
 }
 
 /**
- * Send the non-publication or unpublication email to the seller of a module.
+ * Send the validation email to the seller of a module.
  * The recipient is the first seller linked to the service. The email is sent in plain text.
  *
  * @param  DoliDB  $db      Database handler
  * @param  Product $product Product (service) object
- * @param  string  $type    'refuse' or 'unpublish' (selects the template)
+ * @param  string  $type    'validate', 'refuse' or 'unpublish' (selects the template)
  * @param  string  $reason  Reason inserted in the email (replaces __REASON__)
  * @return string           Empty string if the email was sent, error message otherwise
  */
@@ -603,6 +947,33 @@ function marketplaceSendValidationMail($db, $product, $type, $reason)
 }
 
 /**
+ * Sort the columns of a list by the position saved by the user with the drag and drop of the column selector (Dolibarr 24+).
+ * Use the core template arrayfield_object_position_fields.tpl.php, with a fallback for Dolibarr < 25: the template
+ * does not exist before 24 and its version 24 generates PHP warnings with keys that have no table prefix.
+ *
+ * @param  array<string,array<string,mixed>> $arrayfields Definition of the columns
+ * @param  string                            $contextpage Context page of the list
+ * @return array<string,array<string,mixed>>              Columns sorted by position
+ */
+function marketplaceSortFieldsByUserPosition($arrayfields, $contextpage)
+{
+	global $user; // Used by the template
+
+	if ((int) DOL_VERSION >= 25) {
+		include DOL_DOCUMENT_ROOT.'/core/tpl/arrayfield_object_position_fields.tpl.php';
+	} else {
+		$positionfields = dolExplodeIntoArray(getDolUserString('MAIN_POSITIONFIELDS_'.$contextpage), ',', ':');
+		foreach ($arrayfields as $key => $val) {
+			if (isset($positionfields[$key])) {
+				$arrayfields[$key]['position'] = (int) $positionfields[$key];
+			}
+		}
+	}
+
+	return dol_sort_array($arrayfields, 'position');
+}
+
+/**
  * Record a validation action in the agenda of the service.
  * These events are used by the dashboard KPI (actions per period, average processing time).
  *
@@ -610,16 +981,18 @@ function marketplaceSendValidationMail($db, $product, $type, $reason)
  * @param  User    $user    User who performs the action
  * @param  Product $product Product (service) concerned
  * @param  string  $code    Event code: MKT_VALIDATE, MKT_REFUSE or MKT_UNPUBLISH
- * @param  string  $label   Event label
+ * @param  string  $label   Event label (truncated to 128 characters by ActionComm)
+ * @param  string  $note    Full text to keep into the private note of the event
  * @return int              ID of the created event if > 0, <= 0 on error
  */
-function marketplaceLogValidationAction($db, $user, $product, $code, $label)
+function marketplaceLogValidationAction($db, $user, $product, $code, $label, $note = '')
 {
 	require_once DOL_DOCUMENT_ROOT.'/comm/action/class/actioncomm.class.php';
 	$ev = new ActionComm($db);
 	$ev->type_code = 'AC_OTH_AUTO';
 	$ev->code = $code; // MKT_VALIDATE | MKT_REFUSE | MKT_UNPUBLISH
 	$ev->label = $label;
+	$ev->note_private = $note;
 	$ev->datep = dol_now();
 	$ev->datef = dol_now();
 	$ev->percentage = -1;

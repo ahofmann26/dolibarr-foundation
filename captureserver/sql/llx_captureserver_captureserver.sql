@@ -33,6 +33,7 @@ CREATE TABLE llx_captureserver_captureserver(
 
 	versiondolibarr VARCHAR(128),
 	versionblockedlog VARCHAR(128),
+	versionblockedlogcert VARCHAR(128),
 	country_code VARCHAR(8),
 	company_state VARCHAR(128),
 	registerid VARCHAR(128),
@@ -44,6 +45,6 @@ CREATE TABLE llx_captureserver_captureserver(
 	lastsignature VARCHAR(128),
 	lastdatecreation VARCHAR(32),
 	registername VARCHAR(128),
-	registerprofid VARCHAR(128),
+	registerprofid VARCHAR(128)
 	-- END MODULEBUILDER FIELDS
 ) ENGINE=innodb;
